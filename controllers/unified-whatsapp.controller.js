@@ -3870,6 +3870,28 @@ export const getEmbbededSignupConnection = async (req, res) => {
       }
     }
 
+    if (!phoneData.display_phone_number && metaSettings?.system_user_token) {
+      try {
+        const sysPhoneRes = await axios.get(
+          `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.phone_number_id}`,
+          {
+            params: {
+              fields: 'display_phone_number,verified_name,quality_rating,is_on_biz_app,platform_type'
+            },
+            headers: {
+              Authorization: `Bearer ${metaSettings.system_user_token}`
+            }
+          }
+        );
+        if (sysPhoneRes?.data?.display_phone_number) {
+          phoneData = sysPhoneRes.data;
+          console.log('[EmbeddedSignup] Successfully fetched phone details via System User Token:', phoneData.display_phone_number);
+        }
+      } catch (sysErr) {
+        console.warn('[EmbeddedSignup] System User Token phone fetch also failed:', sysErr.response?.data || sysErr.message);
+      }
+    }
+
     const display_phone_number = phoneData.display_phone_number || signupData.display_phone_number || signupData.phone_number || (signupData.phone_number_id ? `+${signupData.phone_number_id}` : 'WhatsApp Business');
     const verified_name = phoneData.verified_name || signupData.verified_name || display_phone_number;
     const quality_rating = phoneData.quality_rating || 'UNKNOWN';

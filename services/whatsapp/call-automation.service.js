@@ -919,6 +919,7 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                 `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}?output_format=pcm_16000`,
                 {
                     text,
+                    model_id: 'eleven_turbo_v2'
                     model_id: ttsModel
                 },
                 {
