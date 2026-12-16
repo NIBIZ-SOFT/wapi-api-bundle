@@ -1,4 +1,4 @@
-import { WhatsappCallAgent, WhatsappCallLog, WhatsappCallSetting, Contact, AIModel, WhatsappPhoneNumber } from '../../models/index.js';
+import { WhatsappCallAgent, WhatsappCallLog, WhatsappCallSetting, Contact, AIModel, WhatsappPhoneNumber, Message } from '../../models/index.js';
 import wrtcPkg from '@roamhq/wrtc';
 import axios from 'axios';
 import fs from 'fs';
@@ -1053,6 +1053,78 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
         }
     }
 
+    async buildUnifiedCustomerMemory(callLog) {
+        if (!callLog?.contact_id) return '';
+        try {
+            const [contact, recentMsgs, prevCalls] = await Promise.all([
+                Contact.findById(callLog.contact_id).lean(),
+                Message.find({ contact_id: callLog.contact_id, deleted_at: null })
+                    .sort({ wa_timestamp: -1 })
+                    .limit(10)
+                    .lean(),
+                WhatsappCallLog.find({
+                    contact_id: callLog.contact_id,
+                    ...(callLog._id ? { _id: { $ne: callLog._id } } : {})
+                })
+                    .sort({ created_at: -1 })
+                    .limit(4)
+                    .lean()
+            ]);
+
+            const parts = [];
+
+            if (contact) {
+                const rawPhone = String(contact.phone_number || '');
+                const localPhone = rawPhone.startsWith('880') && rawPhone.length === 13 ? '0' + rawPhone.slice(2) : rawPhone;
+                parts.push(`Caller Profile: Name="${contact.name || 'Unknown'}", WhatsApp Number="${localPhone || rawPhone}"`);
+            }
+
+            // Collect past orders from previous calls
+            const pastOrders = [];
+            for (const pc of (prevCalls || [])) {
+                for (const tf of (pc.triggered_functions || [])) {
+                    if (tf.function_name === 'place_ecommerce_order' && tf.result?.success && tf.result?.order) {
+                        const o = tf.result.order;
+                        pastOrders.push(`Order #${o.order_number || o.id}: Name=${o.name || ''}, Phone=${o.contact_number || ''}, Address=${o.shipping_address || ''}, Total=৳${o.total_amount || o.total || ''}, Status=${o.status || 'pending'}`);
+                    }
+                }
+            }
+            if (pastOrders.length > 0) {
+                parts.push(`Previous Orders Placed:\n- ${pastOrders.join('\n- ')}`);
+            }
+
+            // Previous call transcripts (most recent 2 calls)
+            const prevCallSnippets = (prevCalls || [])
+                .filter(c => c.transcription && c.transcription.trim())
+                .slice(0, 2)
+                .reverse()
+                .map((c, idx) => {
+                    const lines = c.transcription.trim().split('\n').slice(-6).join(' | ');
+                    return `Previous Call ${idx + 1}: ${lines}`;
+                });
+            if (prevCallSnippets.length > 0) {
+                parts.push(`Previous Call History:\n${prevCallSnippets.join('\n')}`);
+            }
+
+            // Recent WhatsApp chat messages
+            if (recentMsgs && recentMsgs.length > 0) {
+                const chatLines = recentMsgs
+                    .filter(m => m.content && typeof m.content === 'string')
+                    .reverse()
+                    .map(m => `${m.direction === 'inbound' ? 'Customer (Chat)' : 'Chatbot (Chat)'}: ${m.content.replace(/\s+/g, ' ').substring(0, 220)}`);
+                if (chatLines.length > 0) {
+                    parts.push(`Recent WhatsApp Chat History:\n${chatLines.join('\n')}`);
+                }
+            }
+
+            if (parts.length === 0) return '';
+            return `\n\n=== UNIFIED CUSTOMER MEMORY (CALL + WHATSAPP CHAT + PAST ORDERS) ===\n${parts.join('\n\n')}\nMEMORY RULE: You ALREADY know the customer's WhatsApp Number, Name, Address, Past Orders, and Chat History shown above! NEVER say "আগের কলের তথ্য সেভ থাকে না" or ask them to repeat a number/address you already have above. Confirm warmly instead (e.g. "আপনার এই নম্বর আর আগের ঠিকানায় পাঠাবো নাকি অন্য ঠিকানা দেবেন?")!`;
+        } catch (err) {
+            console.warn('[CallAutomation] Failed to load unified customer memory:', err.message);
+            return '';
+        }
+    }
+
     async processAIRequest(agent, params, callLog) {
         const { prompt, training_url, include_concise_instruction } = agent.ai_config || {};
 
@@ -1065,6 +1137,11 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
 
         const isEcommerceEnabled = Boolean(agent.ecommerce?.enabled);
         let fullPrompt = `${prompt}`;
+
+        const unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
+        if (unifiedMemory) {
+            fullPrompt += unifiedMemory;
+        }
 
         if (include_concise_instruction !== false) {
             fullPrompt += `\n\nIMPORTANT VOICE CALL INSTRUCTIONS:\n- Keep your responses VERY short (1-3 natural spoken sentences max)\n- Do not include any special characters, markdown, asterisks, bullet points, or emojis\n- Speak naturally and clearly in Bengali (বাংলা) or the language the customer uses\n- Be conversational, polite, and brief\n- Do NOT repeat information you have already provided in this conversation\n- Do NOT ask for information the customer has already given`;

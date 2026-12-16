@@ -23,7 +23,8 @@ const {
     InstagramConnection,
     Message,
     Sequence,
-    WhatsappWaba
+    WhatsappWaba,
+    WhatsappCallLog
 } = db;
 
 
@@ -1178,20 +1179,47 @@ export const sendAutomatedReply = async (params) => {
 
                 const ecommerce = chatbot.ecommerce && chatbot.ecommerce.enabled ? chatbot.ecommerce : null;
 
-                // Fetch recent conversation history so the bot has memory of what was discussed
+                // Fetch recent conversation history (WhatsApp Chat + Voice Calls & Orders) so the bot has unified memory
                 let recentHistoryText = '';
                 try {
-                    const recentMsgs = await Message.find({ contact_id: contactDoc._id })
-                        .sort({ wa_timestamp: -1 })
-                        .limit(8)
-                        .lean();
+                    const [recentMsgs, recentCalls] = await Promise.all([
+                        Message.find({ contact_id: contactDoc._id })
+                            .sort({ wa_timestamp: -1 })
+                            .limit(8)
+                            .lean(),
+                        WhatsappCallLog.find({ contact_id: contactDoc._id })
+                            .sort({ created_at: -1 })
+                            .limit(3)
+                            .lean()
+                    ]);
+
+                    const historyBlocks = [];
                     if (recentMsgs && recentMsgs.length > 0) {
-                        recentHistoryText = recentMsgs.reverse().map(m => 
+                        historyBlocks.push(recentMsgs.reverse().map(m =>
                             `${m.direction === 'inbound' ? 'Customer' : 'Assistant'}: ${m.content}`
-                        ).join('\n');
+                        ).join('\n'));
                     }
+
+                    if (recentCalls && recentCalls.length > 0) {
+                        const callSummaries = recentCalls.reverse().map((c, idx) => {
+                            const orders = (c.triggered_functions || [])
+                                .filter(tf => tf.function_name === 'place_ecommerce_order' && tf.result?.success && tf.result?.order)
+                                .map(tf => {
+                                    const o = tf.result.order;
+                                    return `Order #${o.order_number || o.id} (Total: ৳${o.total_amount || o.total || ''}, Address: ${o.shipping_address || ''}, Status: ${o.status || 'pending'})`;
+                                });
+                            const transcriptTail = c.transcription ? c.transcription.trim().split('\n').slice(-6).join(' | ') : '';
+                            return `[Voice Call ${idx + 1}]${orders.length ? ' Orders Placed: ' + orders.join('; ') : ''}${transcriptTail ? ' | Summary: ' + transcriptTail : ''}`;
+                        }).filter(Boolean);
+
+                        if (callSummaries.length > 0) {
+                            historyBlocks.push(`--- RECENT VOICE CALLS & CALL ORDERS ---\n${callSummaries.join('\n')}`);
+                        }
+                    }
+
+                    recentHistoryText = historyBlocks.join('\n\n');
                 } catch (historyErr) {
-                    console.error('[Chatbot] Error fetching recent messages history:', historyErr);
+                    console.error('[Chatbot] Error fetching recent messages/call history:', historyErr);
                 }
 
                 let liveContext = '';
