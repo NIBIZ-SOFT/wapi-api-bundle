@@ -1106,7 +1106,9 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                 }
 
                 if (matchedProduct) {
-                    const rawVars = matchedProduct.variations || matchedProduct.product_variations || [];
+                    const rawVars = Array.isArray(matchedProduct.variations)
+                        ? matchedProduct.variations
+                        : (Array.isArray(matchedProduct.product_variations) ? matchedProduct.product_variations : []);
                     const varSummary = rawVars.slice(0, 16).map(v => {
                         const label = v.sku ? v.sku.replace(/^PROD-[A-Z0-9]+-/i, '').replace(/-/g, ' ') : (v.name || `Var #${v.id}`);
                         return { id: v.id, label, price: v.sale_price || v.price, stock: v.stock };
