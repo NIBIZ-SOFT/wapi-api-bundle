@@ -917,12 +917,12 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
 
             const TTS_SAMPLE_RATE = 24000;
             const FRAME_BYTES = (TTS_SAMPLE_RATE / 100) * 2; // 480 bytes per 10ms frame at 24kHz 16-bit mono
-            const targetVoice = (voice_id || 'JBFqnCBsd6RMkjVDRZzb').trim();
+            const targetVoice = (voice_id || 'cGXLo2HkSQrNgdmatXEq').trim();
             const isBengali = /[\u0980-\u09FF]/.test(text);
-            const ttsModel = isBengali ? 'eleven_multilingual_v2' : (agent.voice_config?.tts_model_id || 'eleven_multilingual_v2');
+            const ttsModel = isBengali ? 'eleven_v3_conversational' : (agent.voice_config?.tts_model_id || 'eleven_v3_conversational');
 
             const response = await axios.post(
-                `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}/stream?output_format=pcm_24000&optimize_streaming_latency=2`,
+                `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}/stream?output_format=pcm_24000`,
                 {
                     text,
                     model_id: ttsModel,
