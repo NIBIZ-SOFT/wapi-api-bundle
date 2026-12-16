@@ -927,9 +927,9 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                     text,
                     model_id: ttsModel,
                     voice_settings: {
-                        stability: 0.55,
-                        similarity_boost: 0.78,
-                        style: 0.15,
+                        stability: 0.40,
+                        similarity_boost: 0.80,
+                        style: 0.35,
                         use_speaker_boost: true
                     }
                 },
