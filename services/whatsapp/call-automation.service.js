@@ -1075,7 +1075,7 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
 
             if (contact) {
                 const rawPhone = String(contact.phone_number || '');
-                const localPhone = rawPhone.startsWith('880') && rawPhone.length === 13 ? '0' + rawPhone.slice(2) : rawPhone;
+                const localPhone = rawPhone.startsWith('880') && rawPhone.length === 13 ? rawPhone.slice(2) : rawPhone;
                 parts.push(`Caller Profile: Name="${contact.name || 'Unknown'}", WhatsApp Number="${localPhone || rawPhone}"`);
             }
 
