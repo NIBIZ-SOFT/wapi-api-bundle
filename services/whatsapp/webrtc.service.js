@@ -9,11 +9,17 @@ import callAutomationService from './call-automation.service.js';
 import whatsappCallingService from './whatsapp-calling.service.js';
 import axios from 'axios';
 
+const OUTPUT_SAMPLE_RATE = 24000;
+const OUTPUT_FRAME_SIZE = OUTPUT_SAMPLE_RATE / 100; // 240 samples = 10ms at 24kHz
+const INPUT_SAMPLE_RATE = 16000;
+
 const activeCalls = new Map();
 const outputQueues = new Map();
-const playbackIntervals = new Map();
+const playbackTimers = new Map();
 
 const agentSpeaking = new Map();
+const agentStreaming = new Map();
+const agentEchoTailTimers = new Map();
 const speechProcessing = new Map();
 
 class WebRTCManager extends EventEmitter {
@@ -23,7 +29,7 @@ class WebRTCManager extends EventEmitter {
         this.callData = new Map();
         this.incomingAudioBuffers = new Map();
         this.outputQueues = outputQueues;
-        this.playbackIntervals = playbackIntervals;
+        this.playbackIntervals = playbackTimers;
         this.outboundConnections = new Map();
     }
 
@@ -57,10 +63,7 @@ class WebRTCManager extends EventEmitter {
             _lastSdpAnswer: ''
         });
 
-        const playbackInterval = setInterval(() => {
-            this.playAudioFrame(waCallId);
-        }, 10);
-        playbackIntervals.set(waCallId, playbackInterval);
+        this._startPlaybackLoop(waCallId);
 
         let latestTimestamp = 0;
 
@@ -81,7 +84,7 @@ class WebRTCManager extends EventEmitter {
 
                 if (!expectedSampleRate) {
                     expectedSampleRate = data.sampleRate;
-                    console.log(`[WebRTC] Incoming audio sample rate: ${expectedSampleRate}Hz`);
+                    console.log(`[WebRTC] Incoming audio sample rate: ${expectedSampleRate}Hz -> processing at ${INPUT_SAMPLE_RATE}Hz`);
                 }
 
                 if (frameCount % 100 === 0) {
@@ -90,11 +93,11 @@ class WebRTCManager extends EventEmitter {
                 }
 
                 let samplesToProcess = data.samples;
-                if (data.sampleRate !== 8000) {
-                    samplesToProcess = this._resampleInt16(data.samples, data.sampleRate, 8000);
+                if (data.sampleRate !== INPUT_SAMPLE_RATE) {
+                    samplesToProcess = this._resampleInt16(data.samples, data.sampleRate, INPUT_SAMPLE_RATE);
                 }
 
-                this._processIncomingAudio(waCallId, samplesToProcess, 8000, agent, callLog);
+                this._processIncomingAudio(waCallId, samplesToProcess, INPUT_SAMPLE_RATE, agent, callLog);
             };
 
             console.log(`[WebRTC] Audio sink created for call ${waCallId}`);
@@ -132,6 +135,48 @@ class WebRTCManager extends EventEmitter {
         return modifiedSdp;
     }
 
+    _startPlaybackLoop(waCallId) {
+        this._stopPlaybackLoop(waCallId);
+        const state = {
+            active: true,
+            nextFrameTime: performance.now() + 10,
+            timer: null
+        };
+        playbackTimers.set(waCallId, state);
+
+        const tick = () => {
+            if (!state.active || !this.connections.has(waCallId)) return;
+
+            const now = performance.now();
+            // Send 1 frame per 10ms slot; catch up at most 2 frames if event loop hiccupped
+            let framesSent = 0;
+            while (state.nextFrameTime <= now + 1 && framesSent < 2) {
+                this.playAudioFrame(waCallId);
+                state.nextFrameTime += 10;
+                framesSent++;
+            }
+
+            // If we fell behind by > 60ms (e.g. heavy GC), resync clock to avoid burst
+            if (now - state.nextFrameTime > 60) {
+                state.nextFrameTime = now + 10;
+            }
+
+            const delay = Math.max(1, Math.round(state.nextFrameTime - performance.now()));
+            state.timer = setTimeout(tick, delay);
+        };
+
+        state.timer = setTimeout(tick, 10);
+    }
+
+    _stopPlaybackLoop(waCallId) {
+        const state = playbackTimers.get(waCallId);
+        if (state) {
+            state.active = false;
+            if (state.timer) clearTimeout(state.timer);
+            playbackTimers.delete(waCallId);
+        }
+    }
+
     playAudioFrame(waCallId) {
         const connection = this.connections.get(waCallId);
         if (!connection) return;
@@ -140,14 +185,27 @@ class WebRTCManager extends EventEmitter {
         const outputQueue = outputQueues.get(waCallId);
 
         if (!outputQueue || outputQueue.length === 0) {
-            const silence = new Int16Array(80).fill(0);
+            // Release agentSpeaking lock shortly after queue drains (if not actively streaming)
+            if (agentSpeaking.get(waCallId) && !agentStreaming.get(waCallId) && !agentEchoTailTimers.has(waCallId)) {
+                const tailTimer = setTimeout(() => {
+                    agentEchoTailTimers.delete(waCallId);
+                    const q = outputQueues.get(waCallId);
+                    if (!agentStreaming.get(waCallId) && (!q || q.length === 0)) {
+                        agentSpeaking.set(waCallId, false);
+                        console.log(`[WebRTC] Agent speaking lock released for ${waCallId}`);
+                    }
+                }, 350);
+                agentEchoTailTimers.set(waCallId, tailTimer);
+            }
+
+            const silence = new Int16Array(OUTPUT_FRAME_SIZE);
             try {
                 audioSource.onData({
                     samples: silence,
-                    sampleRate: 8000,
+                    sampleRate: OUTPUT_SAMPLE_RATE,
                     bitsPerSample: 16,
                     channelCount: 1,
-                    numberOfFrames: 80
+                    numberOfFrames: OUTPUT_FRAME_SIZE
                 });
             } catch (e) {}
             return;
@@ -157,10 +215,10 @@ class WebRTCManager extends EventEmitter {
         try {
             audioSource.onData({
                 samples: frame,
-                sampleRate: 8000,
+                sampleRate: OUTPUT_SAMPLE_RATE,
                 bitsPerSample: 16,
                 channelCount: 1,
-                numberOfFrames: 80
+                numberOfFrames: OUTPUT_FRAME_SIZE
             });
         } catch (e) {}
     }
@@ -171,6 +229,7 @@ class WebRTCManager extends EventEmitter {
         if (!audioBuffer) {
             audioBuffer = {
                 frames: [],
+                preRoll: [],
                 lastActivity: Date.now(),
                 isSpeaking: false,
                 silenceCount: 0,
@@ -181,8 +240,9 @@ class WebRTCManager extends EventEmitter {
 
         const rms = this.calculateRMS(samples);
 
-        const SPEECH_THRESHOLD = 50;
-        const SILENCE_THRESHOLD = 30;
+        const SPEECH_THRESHOLD = 180;
+        const SILENCE_THRESHOLD = 100;
+        const PRE_ROLL_FRAMES = 15; // 150ms pre-roll to avoid clipping first syllable
 
         if (audioBuffer.totalFramesCaptured % 100 === 0) {
             console.log(`[WebRTC] Debug - RMS: ${rms.toFixed(2)}, isSpeaking: ${audioBuffer.isSpeaking}, frames: ${audioBuffer.frames.length}, agentSpeaking: ${!!agentSpeaking.get(waCallId)}`);
@@ -191,6 +251,10 @@ class WebRTCManager extends EventEmitter {
         audioBuffer.totalFramesCaptured++;
 
         if (rms > SPEECH_THRESHOLD) {
+            if (!audioBuffer.isSpeaking && audioBuffer.preRoll.length > 0) {
+                audioBuffer.frames.push(...audioBuffer.preRoll);
+                audioBuffer.preRoll = [];
+            }
             audioBuffer.isSpeaking = true;
             audioBuffer.silenceCount = 0;
             audioBuffer.frames.push(new Int16Array(samples));
@@ -201,10 +265,15 @@ class WebRTCManager extends EventEmitter {
             }
         } else if (rms < SILENCE_THRESHOLD && audioBuffer.isSpeaking) {
             audioBuffer.silenceCount++;
+            // Keep trailing silence frames briefly for natural STT endpointing
+            if (audioBuffer.silenceCount <= 15) {
+                audioBuffer.frames.push(new Int16Array(samples));
+            }
 
-            const MIN_SPEECH_FRAMES = 40;
+            const MIN_SPEECH_FRAMES = 30; // 300ms minimum speech
+            const END_OF_SPEECH_SILENCE_FRAMES = 55; // 550ms natural pause
 
-            if (audioBuffer.silenceCount >= 20 && audioBuffer.frames.length >= MIN_SPEECH_FRAMES) {
+            if (audioBuffer.silenceCount >= END_OF_SPEECH_SILENCE_FRAMES && audioBuffer.frames.length >= MIN_SPEECH_FRAMES) {
                 if (agentSpeaking.get(waCallId)) {
                     console.log(`[WebRTC] Agent is speaking; discarding ${audioBuffer.frames.length} captured frames (echo/background suppression).`);
                     audioBuffer.frames = [];
@@ -226,7 +295,7 @@ class WebRTCManager extends EventEmitter {
                     this._processSpeech(waCallId, agent, callLog, framesToProcess)
                         .catch(err => console.error('[WebRTC] Speech processing error:', err));
                 }
-            } else if (audioBuffer.silenceCount >= 20 && audioBuffer.frames.length < MIN_SPEECH_FRAMES) {
+            } else if (audioBuffer.silenceCount >= END_OF_SPEECH_SILENCE_FRAMES && audioBuffer.frames.length < MIN_SPEECH_FRAMES) {
                 audioBuffer.frames = [];
                 audioBuffer.isSpeaking = false;
                 audioBuffer.silenceCount = 0;
@@ -235,11 +304,16 @@ class WebRTCManager extends EventEmitter {
             if (audioBuffer.isSpeaking && rms >= SILENCE_THRESHOLD) {
                 audioBuffer.frames.push(new Int16Array(samples));
                 audioBuffer.lastActivity = Date.now();
+            } else if (!audioBuffer.isSpeaking) {
+                audioBuffer.preRoll.push(new Int16Array(samples));
+                if (audioBuffer.preRoll.length > PRE_ROLL_FRAMES) {
+                    audioBuffer.preRoll.shift();
+                }
             }
         }
 
-        const MIN_SPEECH_FRAMES_TIMEOUT = 60;
-        if (audioBuffer.frames.length >= MIN_SPEECH_FRAMES_TIMEOUT && Date.now() - audioBuffer.lastActivity > 4000) {
+        const MIN_SPEECH_FRAMES_TIMEOUT = 40;
+        if (audioBuffer.frames.length >= MIN_SPEECH_FRAMES_TIMEOUT && Date.now() - audioBuffer.lastActivity > 3000) {
             if (!agentSpeaking.get(waCallId) && !speechProcessing.get(waCallId)) {
                 const framesToProcess = [...audioBuffer.frames];
                 audioBuffer.frames = [];
@@ -256,10 +330,19 @@ class WebRTCManager extends EventEmitter {
             }
         }
 
-        if (audioBuffer.frames.length > 300) {
-            console.warn(`[WebRTC] Audio buffer overflow (${audioBuffer.frames.length} frames), clearing...`);
-            audioBuffer.frames = [];
-            audioBuffer.isSpeaking = false;
+        if (audioBuffer.frames.length > 1500) {
+            console.warn(`[WebRTC] Audio buffer overflow (${audioBuffer.frames.length} frames = 15s), flushing to STT...`);
+            if (!agentSpeaking.get(waCallId) && !speechProcessing.get(waCallId)) {
+                const framesToProcess = [...audioBuffer.frames];
+                audioBuffer.frames = [];
+                audioBuffer.isSpeaking = false;
+                audioBuffer.silenceCount = 0;
+                this._processSpeech(waCallId, agent, callLog, framesToProcess)
+                    .catch(err => console.error('[WebRTC] Speech processing error:', err));
+            } else {
+                audioBuffer.frames = [];
+                audioBuffer.isSpeaking = false;
+            }
         }
     }
 
@@ -271,7 +354,7 @@ class WebRTCManager extends EventEmitter {
         return Math.sqrt(sum / samples.length);
     }
 
-    generateWavBuffer(pcmBuffer, sampleRate = 8000, channels = 1, bitsPerSample = 16) {
+    generateWavBuffer(pcmBuffer, sampleRate = INPUT_SAMPLE_RATE, channels = 1, bitsPerSample = 16) {
         const dataSize = pcmBuffer.length;
         const buffer = Buffer.alloc(44 + dataSize);
 
@@ -314,12 +397,12 @@ class WebRTCManager extends EventEmitter {
                         return buf;
                     }));
 
-                    const wavBuffer = this.generateWavBuffer(pcmBuffer, 8000, 1, 16);
+                    const wavBuffer = this.generateWavBuffer(pcmBuffer, INPUT_SAMPLE_RATE, 1, 16);
                     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
                     const filename = `user_${waCallId}_${timestamp}.wav`;
                     const audioFilePath = path.join(recordingsDir, filename);
                     fs.writeFileSync(audioFilePath, wavBuffer);
-                    console.log(`[WebRTC] Saved user audio: ${audioFilePath} (${(pcmBuffer.length / (8000 * 2)).toFixed(2)}s at 8kHz)`);
+                    console.log(`[WebRTC] Saved user audio: ${audioFilePath} (${(pcmBuffer.length / (INPUT_SAMPLE_RATE * 2)).toFixed(2)}s at ${INPUT_SAMPLE_RATE}Hz)`);
 
                     callLog.recordings = callLog.recordings || { user: [], agent: [] };
                     if (!Array.isArray(callLog.recordings.user)) callLog.recordings.user = [];
@@ -345,56 +428,89 @@ class WebRTCManager extends EventEmitter {
     }
 
 
-    async playAudio(waCallId, pcmBuffer) {
+    beginAudioStream(waCallId) {
+        if (!this.connections.has(waCallId)) return;
+        const existingTail = agentEchoTailTimers.get(waCallId);
+        if (existingTail) {
+            clearTimeout(existingTail);
+            agentEchoTailTimers.delete(waCallId);
+        }
+        agentStreaming.set(waCallId, true);
+        agentSpeaking.set(waCallId, true);
+    }
+
+    endAudioStream(waCallId) {
+        agentStreaming.set(waCallId, false);
+    }
+
+    enqueueAudioChunk(waCallId, pcmBuffer, inputSampleRate = OUTPUT_SAMPLE_RATE, options = {}) {
+        const connection = this.connections.get(waCallId);
+        if (!connection || !pcmBuffer || pcmBuffer.length < 2) return 0;
+
+        const outputQueue = outputQueues.get(waCallId);
+        if (!outputQueue) return 0;
+
+        const existingTail = agentEchoTailTimers.get(waCallId);
+        if (existingTail) {
+            clearTimeout(existingTail);
+            agentEchoTailTimers.delete(waCallId);
+        }
+        agentSpeaking.set(waCallId, true);
+
+        const evenLen = pcmBuffer.length - (pcmBuffer.length % 2);
+        let pcmSamples;
+        if (pcmBuffer.byteOffset % 2 === 0) {
+            pcmSamples = new Int16Array(pcmBuffer.buffer, pcmBuffer.byteOffset, evenLen / 2);
+        } else {
+            const aligned = Buffer.from(pcmBuffer.subarray(0, evenLen));
+            pcmSamples = new Int16Array(aligned.buffer, aligned.byteOffset, evenLen / 2);
+        }
+
+        const targetSamples = inputSampleRate === OUTPUT_SAMPLE_RATE
+            ? pcmSamples
+            : this._resampleInt16(pcmSamples, inputSampleRate, OUTPUT_SAMPLE_RATE);
+
+        let framesAdded = 0;
+        for (let i = 0; i < targetSamples.length; i += OUTPUT_FRAME_SIZE) {
+            const frame = new Int16Array(OUTPUT_FRAME_SIZE);
+            const remaining = Math.min(OUTPUT_FRAME_SIZE, targetSamples.length - i);
+            for (let j = 0; j < remaining; j++) {
+                frame[j] = targetSamples[i + j];
+            }
+            // Smooth 5ms fade-in on very first frame of utterance to prevent click/pop
+            if (options.fadeIn && framesAdded === 0) {
+                const fadeSamples = Math.min(120, remaining);
+                for (let j = 0; j < fadeSamples; j++) {
+                    frame[j] = Math.round(frame[j] * (j / fadeSamples));
+                }
+            }
+            outputQueue.push(frame);
+            framesAdded++;
+        }
+
+        // Smooth 5ms fade-out on very last frame if requested
+        if (options.fadeOut && framesAdded > 0) {
+            const lastFrame = outputQueue[outputQueue.length - 1];
+            const fadeSamples = Math.min(120, OUTPUT_FRAME_SIZE);
+            const startIdx = OUTPUT_FRAME_SIZE - fadeSamples;
+            for (let j = 0; j < fadeSamples; j++) {
+                lastFrame[startIdx + j] = Math.round(lastFrame[startIdx + j] * (1 - j / fadeSamples));
+            }
+        }
+
+        return framesAdded;
+    }
+
+    async playAudio(waCallId, pcmBuffer, inputSampleRate = OUTPUT_SAMPLE_RATE) {
         const connection = this.connections.get(waCallId);
         if (!connection) {
             console.warn(`[WebRTC] playAudio: no connection found for ${waCallId}`);
             return;
         }
 
-        const outputQueue = outputQueues.get(waCallId);
-        if (!outputQueue) return;
-
-        console.log(`[WebRTC] Queueing audio to ${waCallId}. PCM size: ${pcmBuffer.length} bytes`);
-
-        const pcmInput = new Int16Array(
-            pcmBuffer.buffer,
-            pcmBuffer.byteOffset,
-            pcmBuffer.length / 2
-        );
-
-        console.log(`[WebRTC] Input samples: ${pcmInput.length}, Sample rate likely 16000Hz`);
-
-        const pcm8k = this._resampleInt16(pcmInput, 16000, 8000);
-
-        console.log(`[WebRTC] Resampled to ${pcm8k.length} samples at 8kHz (${(pcm8k.length / 8000).toFixed(2)}s)`);
-
-        agentSpeaking.set(waCallId, true);
-
-        const FRAME_SIZE = 80;
-        const totalFrames = Math.ceil(pcm8k.length / FRAME_SIZE);
-        for (let i = 0; i < pcm8k.length; i += FRAME_SIZE) {
-            const frame = new Int16Array(FRAME_SIZE);
-            const remaining = Math.min(FRAME_SIZE, pcm8k.length - i);
-
-            for (let j = 0; j < remaining; j++) {
-                frame[j] = pcm8k[i + j];
-            }
-
-            outputQueue.push(frame);
-        }
-
-        console.log(`[WebRTC] Queued ${totalFrames} frames to ${waCallId}`);
-
-        const estimatedDurationMs = totalFrames * 10 + 800;
-        setTimeout(() => {
-            if (this.connections.has(waCallId)) {
-                if (!outputQueue || outputQueue.length === 0) {
-                    agentSpeaking.set(waCallId, false);
-                    console.log(`[WebRTC] Agent speaking lock released for ${waCallId}`);
-                }
-            }
-        }, estimatedDurationMs);
+        console.log(`[WebRTC] Queueing HD audio to ${waCallId}. PCM size: ${pcmBuffer.length} bytes at ${inputSampleRate}Hz`);
+        const totalFrames = this.enqueueAudioChunk(waCallId, pcmBuffer, inputSampleRate, { fadeIn: true, fadeOut: true });
+        console.log(`[WebRTC] Queued ${totalFrames} HD frames (${(totalFrames * 10 / 1000).toFixed(2)}s at ${OUTPUT_SAMPLE_RATE}Hz) to ${waCallId}`);
     }
 
     _resample(input, srcRate, dstRate, channels = 1) {
@@ -421,6 +537,24 @@ class WebRTCManager extends EventEmitter {
     }
 
     _resampleInt16(input, srcRate, dstRate) {
+        if (srcRate === dstRate) return input;
+
+        // Anti-aliased box-averaging decimation for integer downsampling ratios (e.g. 48000 -> 16000 or 24000)
+        if (srcRate > dstRate && srcRate % dstRate === 0) {
+            const factor = srcRate / dstRate;
+            const outputLength = Math.floor(input.length / factor);
+            const output = new Int16Array(outputLength);
+            for (let i = 0; i < outputLength; i++) {
+                let sum = 0;
+                const base = i * factor;
+                for (let k = 0; k < factor; k++) {
+                    sum += input[base + k];
+                }
+                output[i] = Math.round(sum / factor);
+            }
+            return output;
+        }
+
         const ratio = dstRate / srcRate;
         const outputLength = Math.floor(input.length * ratio);
         const output = new Int16Array(outputLength);
@@ -472,10 +606,12 @@ class WebRTCManager extends EventEmitter {
         if (connection) {
             const { pc, audioSource } = connection;
 
-            const playbackInterval = playbackIntervals.get(waCallId);
-            if (playbackInterval) {
-                clearInterval(playbackInterval);
-                playbackIntervals.delete(waCallId);
+            this._stopPlaybackLoop(waCallId);
+
+            const tailTimer = agentEchoTailTimers.get(waCallId);
+            if (tailTimer) {
+                clearTimeout(tailTimer);
+                agentEchoTailTimers.delete(waCallId);
             }
 
             outputQueues.delete(waCallId);
@@ -490,6 +626,7 @@ class WebRTCManager extends EventEmitter {
         }
 
         agentSpeaking.delete(waCallId);
+        agentStreaming.delete(waCallId);
         speechProcessing.delete(waCallId);
 
         const data = this.callData.get(waCallId);
@@ -529,10 +666,7 @@ class WebRTCManager extends EventEmitter {
             callLog
         });
 
-        const playbackInterval = setInterval(() => {
-            this.playAudioFrame(waCallId);
-        }, 10);
-        playbackIntervals.set(waCallId, playbackInterval);
+        this._startPlaybackLoop(waCallId);
 
         let latestTimestamp = 0;
 
@@ -553,7 +687,7 @@ class WebRTCManager extends EventEmitter {
 
                 if (!expectedSampleRate) {
                     expectedSampleRate = data.sampleRate;
-                    console.log(`[WebRTC] Incoming audio sample rate: ${expectedSampleRate}Hz`);
+                    console.log(`[WebRTC] Incoming audio sample rate: ${expectedSampleRate}Hz -> processing at ${INPUT_SAMPLE_RATE}Hz`);
                 }
 
                 if (frameCount % 100 === 0) {
@@ -562,11 +696,11 @@ class WebRTCManager extends EventEmitter {
                 }
 
                 let samplesToProcess = data.samples;
-                if (data.sampleRate !== 8000) {
-                    samplesToProcess = this._resampleInt16(data.samples, data.sampleRate, 8000);
+                if (data.sampleRate !== INPUT_SAMPLE_RATE) {
+                    samplesToProcess = this._resampleInt16(data.samples, data.sampleRate, INPUT_SAMPLE_RATE);
                 }
 
-                this._processIncomingAudio(waCallId, samplesToProcess, 8000, agent, callLog);
+                this._processIncomingAudio(waCallId, samplesToProcess, INPUT_SAMPLE_RATE, agent, callLog);
             };
 
             console.log(`[WebRTC] Audio sink created for call ${waCallId}`);

@@ -757,13 +757,14 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                 return buf;
             }));
 
-            const minBytes = 8000 * 2 * 0.2;
+            const STT_SAMPLE_RATE = 16000;
+            const minBytes = STT_SAMPLE_RATE * 2 * 0.25;
             if (!pcmBuffer || pcmBuffer.length < minBytes) {
                 console.warn(`[STT] PCM too short (${pcmBuffer?.length || 0} bytes, minimum ${minBytes}), skipping STT.`);
                 return '';
             }
 
-            const wavBuffer = this.generateWavBuffer(pcmBuffer, 8000, 1, 16);
+            const wavBuffer = this.generateWavBuffer(pcmBuffer, STT_SAMPLE_RATE, 1, 16);
 
             const recordingsDir = path.join(process.cwd(), 'uploads', 'recordings');
             if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
@@ -772,8 +773,8 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
             const audioFilePath = path.join(recordingsDir, filename);
             fs.writeFileSync(audioFilePath, wavBuffer);
 
-            const duration = (pcmBuffer.length / (8000 * 2)).toFixed(2);
-            console.log(`[STT] Calling ElevenLabs REST API. WAV: ${audioFilePath} (${duration}s, ${pcmBuffer.length} bytes)`);
+            const duration = (pcmBuffer.length / (STT_SAMPLE_RATE * 2)).toFixed(2);
+            console.log(`[STT] Calling ElevenLabs REST API (16kHz HD). WAV: ${audioFilePath} (${duration}s, ${pcmBuffer.length} bytes)`);
 
             const formData = new FormData();
             formData.append('model_id', 'scribe_v2');
@@ -909,30 +910,87 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
         }
 
         try {
-            console.log(`[TTS] Requesting ElevenLabs TTS for: "${text}"`);
+            console.log(`[TTS] Streaming ElevenLabs HD (24kHz) TTS for: "${text}"`);
 
+            const TTS_SAMPLE_RATE = 24000;
+            const FRAME_BYTES = (TTS_SAMPLE_RATE / 100) * 2; // 480 bytes per 10ms frame at 24kHz 16-bit mono
             const targetVoice = (voice_id || 'JBFqnCBsd6RMkjVDRZzb').trim();
             const isBengali = /[\u0980-\u09FF]/.test(text);
             const ttsModel = isBengali ? 'eleven_multilingual_v2' : (agent.voice_config?.tts_model_id || 'eleven_multilingual_v2');
 
             const response = await axios.post(
-                `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}?output_format=pcm_16000`,
+                `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}/stream?output_format=pcm_24000&optimize_streaming_latency=2`,
                 {
                     text,
-                    model_id: 'eleven_turbo_v2'
-                    model_id: ttsModel
+                    model_id: ttsModel,
+                    voice_settings: {
+                        stability: 0.55,
+                        similarity_boost: 0.78,
+                        style: 0.15,
+                        use_speaker_boost: true
+                    }
                 },
                 {
                     headers: {
                         'xi-api-key': api_key,
                         'Content-Type': 'application/json'
                     },
-                    responseType: 'arraybuffer'
+                    responseType: 'stream',
+                    timeout: 30000
                 }
             );
 
-            const pcmBuffer = Buffer.from(response.data);
-            console.log(`[TTS] Received PCM buffer: ${pcmBuffer.length} bytes (${(pcmBuffer.length / (16000 * 2)).toFixed(2)}s at 16kHz)`);
+            const allChunks = [];
+            let pendingBuf = Buffer.alloc(0);
+            let isFirstChunk = true;
+
+            if (waCallId) {
+                webrtcService.beginAudioStream(waCallId);
+            }
+
+            await new Promise((resolve, reject) => {
+                response.data.on('data', (chunk) => {
+                    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                    allChunks.push(buf);
+
+                    if (waCallId) {
+                        pendingBuf = pendingBuf.length > 0 ? Buffer.concat([pendingBuf, buf]) : buf;
+                        const completeFramesBytes = Math.floor(pendingBuf.length / FRAME_BYTES) * FRAME_BYTES;
+                        if (completeFramesBytes > 0) {
+                            const toSend = pendingBuf.subarray(0, completeFramesBytes);
+                            pendingBuf = pendingBuf.subarray(completeFramesBytes);
+                            try {
+                                webrtcService.enqueueAudioChunk(waCallId, toSend, TTS_SAMPLE_RATE, { fadeIn: isFirstChunk });
+                                isFirstChunk = false;
+                            } catch (e) {
+                                console.error('[TTS] Error while streaming audio chunk to WebRTC:', e.message);
+                            }
+                        }
+                    }
+                });
+
+                response.data.on('end', () => {
+                    if (waCallId) {
+                        if (pendingBuf.length >= 2) {
+                            try {
+                                webrtcService.enqueueAudioChunk(waCallId, pendingBuf, TTS_SAMPLE_RATE, { fadeIn: isFirstChunk, fadeOut: true });
+                            } catch (e) {
+                                console.error('[TTS] Error flushing final audio chunk to WebRTC:', e.message);
+                            }
+                        }
+                        webrtcService.endAudioStream(waCallId);
+                    }
+                    resolve();
+                });
+
+                response.data.on('error', (err) => {
+                    if (waCallId) webrtcService.endAudioStream(waCallId);
+                    reject(err);
+                });
+            });
+
+            const pcmBuffer = Buffer.concat(allChunks);
+            console.log(`[TTS] Streamed HD PCM buffer: ${pcmBuffer.length} bytes (${(pcmBuffer.length / (TTS_SAMPLE_RATE * 2)).toFixed(2)}s at ${TTS_SAMPLE_RATE}Hz)`);
 
             const recordingsDir = path.join(process.cwd(), 'uploads', 'recordings');
             if (!fs.existsSync(recordingsDir)) {
@@ -940,27 +998,19 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
             }
 
             try {
-                const filename = `agent_raw_${waCallId || 'unknown'}_${Date.now()}.wav`;
-                const rawWavPath = path.join(recordingsDir, filename);
-                const rawWav = this.generateWavBuffer(pcmBuffer, 16000, 1, 16);
-                fs.writeFileSync(rawWavPath, rawWav);
-
                 if (agent.recording_config?.enable_agent_recording) {
+                    const filename = `agent_raw_${waCallId || 'unknown'}_${Date.now()}.wav`;
+                    const rawWavPath = path.join(recordingsDir, filename);
+                    const rawWav = this.generateWavBuffer(pcmBuffer, TTS_SAMPLE_RATE, 1, 16);
+                    fs.writeFileSync(rawWavPath, rawWav);
+
                     callLog.recordings = callLog.recordings || { user: [], agent: [] };
                     if (!Array.isArray(callLog.recordings.agent)) callLog.recordings.agent = [];
                     callLog.recordings.agent.push(`/uploads/recordings/${filename}`);
                     await callLog.save();
                 }
             } catch (e) {
-                console.error('[TTS] Failed to write raw debug WAV:', e.message);
-            }
-
-            if (waCallId) {
-                try {
-                    await webrtcService.playAudio(waCallId, pcmBuffer);
-                } catch (e) {
-                    console.error('[TTS] Error while sending audio to WebRTC:', e.message);
-                }
+                console.error('[TTS] Failed to write agent recording WAV:', e.message);
             }
 
             if (agent.recording_config?.enable_transcription) {
