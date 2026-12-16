@@ -90,6 +90,22 @@ const whatsappCallAgentSchema = new mongoose.Schema({
         trigger_keywords: [{ type: String }],
         farewell_message: { type: String, default: 'Thank you for calling. Goodbye!' }
     },
+    ecommerce: {
+        enabled: { type: Boolean, default: false },
+        store_url: { type: String, trim: true, default: '' },
+        api_base_url: { type: String, trim: true, default: '' },
+        image_base_url: { type: String, trim: true, default: '' },
+        product_search_path: { type: String, trim: true, default: '' },
+        product_detail_path: { type: String, trim: true, default: '' },
+        order_checkout_path: { type: String, trim: true, default: '' },
+        order_track_url: { type: String, trim: true, default: '' },
+        support_hotline: { type: String, trim: true, default: '' },
+        shipping_inside_dhaka: { type: Number, default: 80 },
+        shipping_outside_dhaka: { type: Number, default: 120 },
+        currency: { type: String, trim: true, default: '৳' },
+        payment_methods: { type: [String], default: ['Cash on Delivery'] },
+        store_rules: { type: String, default: '' }
+    },
     is_active: {
         type: Boolean,
         default: true

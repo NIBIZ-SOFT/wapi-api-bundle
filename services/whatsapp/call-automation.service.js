@@ -7,6 +7,7 @@ import FormData from 'form-data';
 import whatsappCallingService from './whatsapp-calling.service.js';
 import webrtcService from './webrtc.service.js';
 import opusscript from 'opusscript';
+import { getEcommerceLiveContext, placeEcommerceOrder, resolveProductVariation } from '../../utils/automated-response.service.js';
 
 
 const callAudioBuffers = new Map();
@@ -238,7 +239,9 @@ class CallAutomationService {
             }
 
 
-            const triggeredFunction = this.detectFunctionTrigger(agent.available_functions, userText);
+            const triggeredFunction = agent.ecommerce?.enabled
+                ? null
+                : this.detectFunctionTrigger(agent.available_functions, userText);
             console.log("triggeredFunction", triggeredFunction);
             if (triggeredFunction) {
                 console.log(`[CallAutomation] Function trigger detected: ${triggeredFunction.name}`);
@@ -1047,14 +1050,15 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
             modelId = 'gemini-3.8-flash';
         }
 
+        const isEcommerceEnabled = Boolean(agent.ecommerce?.enabled);
         let fullPrompt = `${prompt}`;
 
         if (include_concise_instruction !== false) {
-            fullPrompt += `\n\nIMPORTANT INSTRUCTIONS:\n- Keep your responses VERY short (1-2 sentences max)\n- Do not include any special characters, emojis, or formatting symbols\n- Speak naturally and clearly\n- Be conversational but brief\n- Do NOT repeat information you have already provided in this conversation\n- Do NOT ask for information the customer has already given`;
+            fullPrompt += `\n\nIMPORTANT VOICE CALL INSTRUCTIONS:\n- Keep your responses VERY short (1-3 natural spoken sentences max)\n- Do not include any special characters, markdown, asterisks, bullet points, or emojis\n- Speak naturally and clearly in Bengali (বাংলা) or the language the customer uses\n- Be conversational, polite, and brief\n- Do NOT repeat information you have already provided in this conversation\n- Do NOT ask for information the customer has already given`;
         }
 
         const allTranscriptions = (callLog.transcription || '').split('\n').filter(t => t.trim());
-        const recentTranscriptions = allTranscriptions.slice(-10);
+        const recentTranscriptions = allTranscriptions.slice(-12);
 
         if (recentTranscriptions.length > 0) {
             fullPrompt += `\n\nCONVERSATION HISTORY (do NOT repeat what Agent already said):`;
@@ -1065,48 +1069,188 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
             });
         }
 
-        fullPrompt += `\n\nCurrent User Message: ${params.user_input || ''}`;
+        const currentUserInput = params.user_input || '';
+        fullPrompt += `\n\nCurrent User Message: ${currentUserInput}`;
+
+        let matchedProduct = null;
+        if (isEcommerceEnabled && currentUserInput) {
+            try {
+                const historyForLookup = recentTranscriptions
+                    .map(line => line.replace(/^User:/i, 'Customer:').replace(/^Agent:/i, 'Assistant:'))
+                    .join('\n');
+                const liveRes = await getEcommerceLiveContext(agent.ecommerce, currentUserInput, historyForLookup);
+                if (liveRes?.matchedProduct) {
+                    matchedProduct = liveRes.matchedProduct;
+                    callLog.last_api_context = {
+                        function_name: 'ecommerce_product_lookup',
+                        fetched_at: new Date(),
+                        data: {
+                            id: matchedProduct.id,
+                            name: matchedProduct.name,
+                            price: matchedProduct.sale_price || matchedProduct.price,
+                            slug: matchedProduct.slug,
+                            variations: matchedProduct.variations || matchedProduct.product_variations || []
+                        }
+                    };
+                    await callLog.save().catch(() => {});
+                }
+                if (liveRes?.context) {
+                    fullPrompt += `\n\n=== LIVE STORE DATA (USE THIS ACCURATELY) ===\n${liveRes.context}`;
+                }
+            } catch (ecomErr) {
+                console.error('[CallAutomation] Live e-commerce context lookup failed:', ecomErr.message);
+            }
+        }
 
         const apiData = params.api_response || callLog.last_api_context?.data;
         if (apiData) {
             const apiSummary = typeof apiData === 'object'
-                ? JSON.stringify(apiData).substring(0, 500)
-                : String(apiData).substring(0, 500);
+                ? JSON.stringify(apiData).substring(0, 700)
+                : String(apiData).substring(0, 700);
 
             const contextLabel = callLog.last_api_context?.function_name
                 ? `Data from ${callLog.last_api_context.function_name}`
                 : 'Product Information Available';
 
             fullPrompt += `\n\n${contextLabel}: ${apiSummary}`;
-            fullPrompt += `\n\nUse this data to answer the user's question accurately. Be specific about prices and details. Provide a complete answer in one response.`;
+            fullPrompt += `\n\nUse this data to answer the user's question accurately. Be specific about prices and details.`;
         }
 
-        fullPrompt += `\n\nTraining Context: ${training_url}`;
+        if (training_url) {
+            fullPrompt += `\n\nTraining Context: ${training_url}`;
+        }
 
-        console.log(`[AI Prompt] Full prompt length: ${fullPrompt.length} chars`);
+        if (isEcommerceEnabled) {
+            const insideDhaka = agent.ecommerce.shipping_inside_dhaka || 80;
+            const outsideDhaka = agent.ecommerce.shipping_outside_dhaka || 120;
+            const hotline = agent.ecommerce.support_hotline || '01410-643138';
+            fullPrompt += `\n\n=== STRUCTURED JSON OUTPUT FORMAT (MANDATORY) ===
+Respond ONLY with a valid JSON object matching this exact schema:
+{
+  "reply_text": "Your natural spoken Bengali reply (1-3 short sentences, NO markdown, NO emojis, NO raw URLs read aloud; for tracking say valokichu dot com slash track-order or hotline ${hotline})",
+  "action": "none" or "place_order",
+  "order_data": null or {
+    "name": "Customer full name",
+    "phone": "Customer mobile number (digits)",
+    "address": "Full delivery address",
+    "area": "Inside Dhaka" or "Outside Dhaka",
+    "shipping_cost": ${insideDhaka} or ${outsideDhaka},
+    "product_id": <numeric product ID from LIVE STORE DATA or last_api_context>,
+    "quantity": 1,
+    "price": <numeric unit price>,
+    "variation": "size/color if mentioned"
+  }
+}
+RULES FOR action="place_order":
+- Trigger action="place_order" ONLY when you have customer's Name, Phone Number, Delivery Address, AND a valid numeric product_id from store data.
+- If any required field is missing, set action="none" and politely ask ONLY for the missing detail in reply_text.`;
+        }
+
+        console.log(`[AI Prompt] Full prompt length: ${fullPrompt.length} chars (ecommerce: ${isEcommerceEnabled})`);
 
         const MAX_RETRIES = 3;
         let lastError;
         for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             try {
+                const requestPayload = {
+                    contents: [
+                        {
+                            parts: [
+                                { text: fullPrompt }
+                            ]
+                        }
+                    ],
+                    ...(isEcommerceEnabled ? {
+                        generationConfig: {
+                            responseMimeType: 'application/json'
+                        }
+                    } : {})
+                };
+
                 const response = await axios.post(
                     `https://generativelanguage.googleapis.com/v1/models/${modelId}:generateContent?key=${agent.ai_config.api_key}`,
-                    {
-                        contents: [
-                            {
-                                parts: [
-                                    { text: fullPrompt }
-                                ]
-                            }
-                        ]
-                    },
+                    requestPayload,
                     {
                         headers: { 'Content-Type': 'application/json' }
                     }
                 );
 
                 const aiText = response.data.candidates[0].content.parts[0].text;
-                const cleanedText = aiText.replace(/\n+/g, ' ').substring(0, 300);
+
+                if (isEcommerceEnabled) {
+                    let parsed = null;
+                    try {
+                        const cleanJson = aiText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                        parsed = JSON.parse(cleanJson);
+                    } catch (parseErr) {
+                        console.warn('[CallAutomation] Failed to parse ecommerce JSON reply, using raw text:', parseErr.message);
+                    }
+
+                    if (parsed && typeof parsed.reply_text === 'string') {
+                        let finalReply = parsed.reply_text.replace(/\n+/g, ' ').replace(/[*#`_]/g, '').trim();
+
+                        if (parsed.action === 'place_order' && parsed.order_data) {
+                            const od = parsed.order_data;
+                            const resolvedProductId = Number(od.product_id || matchedProduct?.id || callLog.last_api_context?.data?.id);
+                            const resolvedPrice = Number(od.price || matchedProduct?.sale_price || matchedProduct?.price || callLog.last_api_context?.data?.price || 0);
+
+                            if (resolvedProductId && od.name && od.phone && od.address) {
+                                try {
+                                    let variationInfo = null;
+                                    if (matchedProduct) {
+                                        variationInfo = resolveProductVariation(matchedProduct, currentUserInput, od);
+                                    }
+
+                                    const orderRes = await placeEcommerceOrder(agent.ecommerce, {
+                                        name: od.name,
+                                        phone: String(od.phone).replace(/[^\d+]/g, ''),
+                                        address: od.address,
+                                        area: od.area || 'Inside Dhaka',
+                                        shipping_cost: Number(od.shipping_cost) || agent.ecommerce.shipping_inside_dhaka || 80,
+                                        notes: `Placed via Valokichu AI Voice Call (${callLog.wa_call_id})`,
+                                        products: [{
+                                            product_id: resolvedProductId,
+                                            ...(variationInfo?.variationId ? { product_variation_id: variationInfo.variationId } : {}),
+                                            ...(variationInfo?.snapshot ? { variation_snapshot: variationInfo.snapshot } : {}),
+                                            quantity: Number(od.quantity) || 1,
+                                            price: resolvedPrice
+                                        }]
+                                    });
+
+                                    callLog.triggered_functions = callLog.triggered_functions || [];
+                                    callLog.triggered_functions.push({
+                                        function_id: 'valokichu_place_order',
+                                        function_name: 'place_ecommerce_order',
+                                        matched_keyword: 'ai_voice_order',
+                                        triggered_at: new Date(),
+                                        executed_at: new Date(),
+                                        result: orderRes,
+                                        user_speech: currentUserInput
+                                    });
+                                    await callLog.save().catch(() => {});
+
+                                    if (orderRes.success && orderRes.order) {
+                                        const orderNum = orderRes.order.order_number || orderRes.order.id || '';
+                                        console.log(`[CallAutomation] Live order placed successfully! Order #${orderNum}`);
+                                        if (orderNum && !finalReply.includes(String(orderNum))) {
+                                            finalReply += ` আপনার অর্ডার নম্বর হলো ${orderNum}।`;
+                                        }
+                                    } else {
+                                        console.error('[CallAutomation] Live order placement failed:', orderRes);
+                                    }
+                                } catch (orderErr) {
+                                    console.error('[CallAutomation] Exception placing live order:', orderErr.message);
+                                }
+                            }
+                        }
+
+                        finalReply = finalReply.substring(0, 450);
+                        console.log(`[AI] Ecommerce voice response: ${finalReply}`);
+                        return finalReply;
+                    }
+                }
+
+                const cleanedText = aiText.replace(/\n+/g, ' ').replace(/[*#`_]/g, '').substring(0, 450);
                 console.log(`[AI] Cleaned response: ${cleanedText}`);
                 return cleanedText;
 
