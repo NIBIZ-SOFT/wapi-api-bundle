@@ -732,6 +732,85 @@ export const cleanReplyUrlsAndFormatting = (text, activeProduct = null) => {
     return cleaned.trim();
 };
 
+const ecommerceCategoriesCache = new Map();
+
+export const getEcommerceCategories = async (ecommerceConfig) => {
+    const base = (ecommerceConfig?.api_base_url || '').replace(/\/$/, '');
+    if (!base) return [];
+    const cached = ecommerceCategoriesCache.get(base);
+    if (cached && (Date.now() - cached.fetchedAt) < 5 * 60 * 1000) {
+        return cached.data;
+    }
+    try {
+        const res = await axios.get(`${base}/api/categories`, { timeout: 5000 });
+        const list = Array.isArray(res.data) ? res.data : (Array.isArray(res.data?.data) ? res.data.data : []);
+        ecommerceCategoriesCache.set(base, { data: list, fetchedAt: Date.now() });
+        return list;
+    } catch (e) {
+        return cached?.data || [];
+    }
+};
+
+const isCleanProductName = (name) => {
+    if (!name || typeof name !== 'string') return false;
+    const stripped = name.replace(/[\s,&\-._/|\\()\[\]{}'"]+/g, '');
+    return stripped.length >= 3;
+};
+
+const resolveEcommerceIntent = (text, categories = []) => {
+    const lower = (text || '').toLowerCase();
+
+    const wantLadies = /(মেয়ে|মেয়ে|নারী|মহিলা|লেডিস|ওমেন|গার্লস|ladies|women|woman|female|girl)/i.test(text);
+    const wantMens = !wantLadies && /(ছেলে|পুরুষ|মেনস|জেন্টস|বয়েজ|men|mens|gents|male|boy)/i.test(text);
+    const wantWinter = /(শীত|শীতের|শীতকালীন|হুডি|জ্যাকেট|সোয়েটার|সোয়েটার|শাল|উইন্টার|winter|hoodie|jacket|sweater|shawl|cardigan)/i.test(text);
+
+    const keywordRules = [
+        { re: /(শীত|শীতের|শীতকালীন|হুডি|জ্যাকেট|সোয়েটার|সোয়েটার|শাল|উইন্টার|winter|hoodie|jacket|sweater|shawl)/i, catMatch: /winter|hoodie/i, terms: ['winter', 'hoodie', 'jacket'] },
+        { re: /(শাড়ি|শাড়ী|saree|sharee)/i, catMatch: /sharee|saree/i, terms: ['sharee', 'saree'] },
+        { re: /(ব্যাগ|পার্স|ব্যাকপ্যাক|bag|bags|purse|backpack)/i, catMatch: /bag/i, terms: ['bag', 'backpack'] },
+        { re: /(জুতা|স্যান্ডেল|স্নিকার্স|shoe|shoes|sneaker|sandal)/i, catMatch: /shoe/i, terms: ['shoe', 'shoes'] },
+        { re: /(ঘড়ি|ঘড়ি|ওয়াচ|watch|smartwatch)/i, catMatch: /watch/i, terms: ['watch'] },
+        { re: /(ড্রপ শোল্ডার|drop shoulder|t-shirt|tshirt|টি-শার্ট|টিশার্ট)/i, catMatch: /drop shoulder/i, terms: ['drop shoulder', 't-shirt'] },
+        { re: /(শার্ট|shirt)/i, catMatch: /shirt/i, terms: ['shirt'] },
+        { re: /(মেকআপ|স্কিনকেয়ার|স্কিন|ক্রিম|লিপস্টিক|makeup|skincare|beauty|cosmetic)/i, catMatch: /makeup|skincare/i, terms: ['skincare', 'makeup'] },
+        { re: /(বাচ্চা|শিশু|বেবি|কিডস|kids|baby|child)/i, catMatch: /kids/i, terms: ['kids', 'baby'] },
+        { re: /(গিফট|উপহার|কাস্টম|gift|customize)/i, catMatch: /gift|customize/i, terms: ['gift'] },
+        { re: /(গ্যাজেট|ইলেকট্রনিক্স|চার্জার|রাউটার|মাইক্রোফোন|ইয়ারবাড|হেডফোন|gadget|electronic|charger|mic|earbud)/i, catMatch: /gadget|electronic/i, terms: ['gadget'] },
+        { re: /(মেয়ে|মেয়ে|নারী|মহিলা|লেডিস|ওমেন|ladies|women)/i, catMatch: /women|ladies/i, terms: ['ladies', 'women'] },
+        { re: /(ছেলে|পুরুষ|মেনস|জেন্টস|men|gents)/i, catMatch: /men|gents/i, terms: ['men', 'gents'] }
+    ];
+
+    const matchedCategoryIds = [];
+    const englishTerms = [];
+
+    for (const rule of keywordRules) {
+        if (rule.re.test(lower)) {
+            englishTerms.push(...rule.terms);
+            for (const cat of categories) {
+                const catText = `${cat.name || ''} ${cat.slug || ''}`;
+                if (rule.catMatch.test(catText)) {
+                    // If user asked for ladies winter, pick Winter Collection (not Men's Fashion)
+                    if (wantLadies && /men's|gents/i.test(catText) && !/women/i.test(catText)) continue;
+                    if (wantMens && /ladies|women|sharee/i.test(catText)) continue;
+                    if (!matchedCategoryIds.includes(cat.id)) {
+                        matchedCategoryIds.push(cat.id);
+                    }
+                }
+            }
+        }
+    }
+
+    const isSearchQuery = matchedCategoryIds.length > 0 || englishTerms.length > 0 || /(আছে|দেখান|দেখতে|চাই|পোশাক|কালেকশন|প্রোডাক্ট|পণ্য|show|available|collection|dress|clothes)/i.test(text);
+    return {
+        matchedCategoryIds,
+        englishTerms: [...new Set(englishTerms)],
+        wantLadies,
+        wantMens,
+        wantWinter,
+        isSearchQuery
+    };
+};
+
 export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, recentHistoryText = '') => {
     if (!ecommerceConfig || !ecommerceConfig.enabled || !incomingText || typeof incomingText !== 'string') {
         return { context: '', matchedProduct: null };
@@ -741,13 +820,16 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
     const base = (ecommerceConfig.api_base_url || '').replace(/\/$/, '');
     const storeDomain = ecommerceConfig.store_url ? ecommerceConfig.store_url.replace(/^https?:\/\//i, '').replace(/\/.*$/, '') : '';
 
-    // 1. Check for a direct product link or slug in incoming text first, then recent conversation
+    const categories = await getEcommerceCategories(ecommerceConfig);
+    const intent = resolveEcommerceIntent(incomingText, categories);
+
+    // 1. Check for a direct product link/slug in incoming text; only fall back to history if NOT a new product/category search
     let slug = null;
     const linkRegex = new RegExp(`(?:${storeDomain.replace('.', '\\.')})?\\/products?\\/([a-zA-Z0-9_-]+)`, 'i');
     const incomingMatch = incomingText.match(linkRegex);
     if (incomingMatch && incomingMatch[1]) {
         slug = incomingMatch[1];
-    } else if (recentHistoryText) {
+    } else if (recentHistoryText && !intent.isSearchQuery) {
         const historyMatches = [...recentHistoryText.matchAll(new RegExp(`(?:${storeDomain.replace('.', '\\.')})?\\/products?\\/([a-zA-Z0-9_-]+)`, 'ig'))];
         if (historyMatches.length > 0) {
             slug = historyMatches[historyMatches.length - 1][1];
@@ -762,12 +844,35 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
         }
     }
 
-    // 2. Product search inquiry
+    // 2. Category-first + Product search inquiry
     const searchPath = ecommerceConfig.product_search_path ? ecommerceConfig.product_search_path.replace(/\/$/, '') : '';
-    if (searchPath && base) {
-        // Collect candidate queries from incoming text first, then recent customer messages
-        let queriesToTry = extractSearchQueries(incomingText);
-        if (queriesToTry.length === 0 && recentHistoryText) {
+    if (searchPath && base && (!incomingMatch)) {
+        const candidateProducts = [];
+        const seenIds = new Set();
+        const addCandidates = (items) => {
+            for (const p of (items || [])) {
+                if (p && p.id && !seenIds.has(p.id) && isCleanProductName(p.name)) {
+                    seenIds.add(p.id);
+                    candidateProducts.push(p);
+                }
+            }
+        };
+
+        // 2a. Fetch from matched categories first (most accurate for Bengali/category queries!)
+        for (const catId of intent.matchedCategoryIds.slice(0, 3)) {
+            try {
+                const res = await axios.get(`${base}${searchPath}?category_id=${catId}&limit=40`, { timeout: 5000 });
+                addCandidates(res.data?.data || []);
+            } catch (e) {
+                console.error(`[Ecommerce Live Context] Error fetching category ${catId}:`, e.message);
+            }
+        }
+
+        // 2b. Also run keyword search using translated English terms + extracted queries
+        let queriesToTry = [...intent.englishTerms, ...extractSearchQueries(incomingText)];
+        queriesToTry = [...new Set(queriesToTry.filter(q => q && q.length > 2))];
+
+        if (queriesToTry.length === 0 && recentHistoryText && !intent.isSearchQuery) {
             const customerLines = recentHistoryText.split('\n')
                 .filter(l => l.startsWith('Customer:'))
                 .map(l => l.replace('Customer:', '').trim());
@@ -780,54 +885,60 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
             }
         }
 
-        if (queriesToTry.length > 0) {
-            const candidateProducts = [];
-            const seenIds = new Set();
-
-            for (const q of queriesToTry) {
-                try {
-                    const res = await axios.get(`${base}${searchPath}?search=${encodeURIComponent(q)}`, { timeout: 5000 });
-                    const products = res.data?.data || [];
-                    for (const p of products) {
-                        if (!seenIds.has(p.id)) {
-                            seenIds.add(p.id);
-                            candidateProducts.push(p);
-                        }
-                    }
-                    if (candidateProducts.length >= 10) break;
-                } catch (e) {
-                    console.error('[Ecommerce Live Context] Error searching products:', e.message);
-                }
+        for (const q of queriesToTry.slice(0, 4)) {
+            if (candidateProducts.length >= 40) break;
+            try {
+                const res = await axios.get(`${base}${searchPath}?search=${encodeURIComponent(q)}`, { timeout: 5000 });
+                addCandidates(res.data?.data || []);
+            } catch (e) {
+                console.error('[Ecommerce Live Context] Error searching products:', e.message);
             }
+        }
 
-            if (candidateProducts.length > 0) {
-                // Score and rank candidates by relevance to customer text
-                candidateProducts.sort((a, b) => scoreProductMatch(b.name, incomingText) - scoreProductMatch(a.name, incomingText));
+        if (candidateProducts.length > 0) {
+            // Score candidates by gender, winter/category match, and keyword relevance
+            const scored = candidateProducts.map(p => {
+                const textBlob = `${p.name || ''} ${p.slug || ''} ${p.category?.name || ''}`.toLowerCase();
+                let score = scoreProductMatch(p.name, `${incomingText} ${intent.englishTerms.join(' ')}`);
 
-                const topProducts = candidateProducts.slice(0, 5);
-                const curr = ecommerceConfig.currency || '৳';
-                const productList = topProducts.map((p, idx) => 
-                    `${idx + 1}. [ID: ${p.id}] ${p.name} — Price: ${curr}${p.sale_price || p.price}\n   Link: ${ecommerceConfig.store_url ? `${ecommerceConfig.store_url.replace(/\/$/, '')}/products/${p.slug}` : p.slug}`
-                ).join('\n\n');
+                if (intent.wantWinter && /(winter|hoodie|jacket|sweater|shawl|cardigan)/i.test(textBlob)) {
+                    score += 8;
+                }
+                if (intent.wantLadies) {
+                    if (/(ladies|women|woman|female|girl|sharee|saree)/i.test(textBlob)) score += 15;
+                    else if (/(men's|mens|gents|boy)/i.test(textBlob)) score -= 12;
+                }
+                if (intent.wantMens) {
+                    if (/(men's|mens|gents|boy)/i.test(textBlob)) score += 15;
+                    else if (/(ladies|women|woman|girl|sharee)/i.test(textBlob)) score -= 12;
+                }
+                if (intent.matchedCategoryIds.includes(p.category_id)) {
+                    score += 5;
+                }
+                return { product: p, score };
+            });
 
-                contextParts.push(`[LIVE SEARCH RESULTS FROM STORE]:
+            scored.sort((a, b) => b.score - a.score);
+            const topProducts = scored.slice(0, 5).map(s => s.product);
+            const curr = ecommerceConfig.currency || '৳';
+            const productList = topProducts.map((p, idx) =>
+                `${idx + 1}. [ID: ${p.id}] ${p.name.trim()} — Price: ${curr}${p.sale_price || p.price}\n   Link: ${ecommerceConfig.store_url ? `${ecommerceConfig.store_url.replace(/\/$/, '')}/products/${p.slug}` : p.slug}`
+            ).join('\n\n');
+
+            contextParts.push(`[LIVE SEARCH RESULTS FROM STORE]:
 ${productList}
-* INSTRUCTION: Use these real product IDs, names, and prices. When listing products, put EACH product on a new line. Output ONLY plain text links like: লিংক: https://store.com/products/slug`);
+* INSTRUCTION: Use ONLY these real product IDs, exact names, and prices. When listing products, put EACH product on a new line. Output ONLY plain text links like: লিংক: https://valokichu.com/products/slug`);
 
-                // If not already matched by direct link in current message, prefer high-scoring candidate as active product
-                const topScore = topProducts[0]?.name ? scoreProductMatch(topProducts[0].name, incomingText) : 0;
-                const incomingHasProductLink = !!incomingMatch;
-
-                if ((!matchedProduct || (!incomingHasProductLink && topScore >= 3)) && topProducts[0]?.slug) {
-                    try {
-                        const topDetail = await getEcommerceLiveProduct(ecommerceConfig, topProducts[0].slug);
-                        matchedProduct = topDetail || topProducts[0];
-                        if (matchedProduct) {
-                            contextParts.unshift(formatProductContext(matchedProduct, ecommerceConfig));
-                        }
-                    } catch (e) {
-                        matchedProduct = topProducts[0];
+            // Only attach a single product's image if there is 1 clear product, not for multi-product category browsing
+            if (!matchedProduct && topProducts.length === 1 && topProducts[0]?.slug) {
+                try {
+                    const topDetail = await getEcommerceLiveProduct(ecommerceConfig, topProducts[0].slug);
+                    matchedProduct = topDetail || topProducts[0];
+                    if (matchedProduct) {
+                        contextParts.unshift(formatProductContext(matchedProduct, ecommerceConfig));
                     }
+                } catch (e) {
+                    matchedProduct = topProducts[0];
                 }
             }
         }

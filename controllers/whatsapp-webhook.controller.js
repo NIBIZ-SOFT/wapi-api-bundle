@@ -870,6 +870,20 @@ export const handleIncomingMessage = async (req, res, io = null) => {
     const message = value.messages[0];
     const phoneNumberId = value.metadata.phone_number_id;
 
+    if (message?.id) {
+      if (processedMids.has(message.id)) {
+        console.log(`[WhatsApp Webhook] Skipping duplicate in-flight/recent webhook for wa_message_id: ${message.id}`);
+        return res.sendStatus(200);
+      }
+      processedMids.add(message.id);
+
+      const alreadySaved = await Message.exists({ wa_message_id: message.id });
+      if (alreadySaved) {
+        console.log(`[WhatsApp Webhook] Skipping already-processed message wa_message_id: ${message.id}`);
+        return res.sendStatus(200);
+      }
+    }
+
     const whatsappPhoneNumber = await WhatsappPhoneNumber.findOne({
       phone_number_id: phoneNumberId
     })
@@ -984,9 +998,13 @@ export const handleIncomingMessage = async (req, res, io = null) => {
 
     let automatedHandled = false;
 
+    const resolvedSenderNumber = message.from || contactDoc.phone_number || waBsuid || message.from_user_id || 'unknown';
+
     const messageDoc = await Message.create({
-      sender_number: message.from,
+      sender_number: resolvedSenderNumber,
+      sender_id: resolvedSenderNumber,
       recipient_number: whatsappPhoneNumber.display_phone_number,
+      workspace_id: whatsappPhoneNumber.waba_id?.workspace_id || contactDoc.workspace_id || null,
       message_type: ['text', 'link', 'image', 'sticker', 'file', 'video', 'poll', 'form', 'system', 'call', 'document', 'audio', 'location', 'interactive', 'template', 'order', 'system_messages', 'reaction'].includes(message.type) ? message.type : 'system_messages',
       content: content || (message.type === 'unsupported' ? 'Unsupported message type received' : null),
       wa_message_id: message.id,
