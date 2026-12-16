@@ -7,7 +7,7 @@ import FormData from 'form-data';
 import whatsappCallingService from './whatsapp-calling.service.js';
 import webrtcService from './webrtc.service.js';
 import opusscript from 'opusscript';
-import { getEcommerceLiveContext, placeEcommerceOrder, resolveProductVariation } from '../../utils/automated-response.service.js';
+import { getEcommerceLiveContext, getEcommerceLiveProduct, formatProductContext, placeEcommerceOrder, resolveProductVariation } from '../../utils/automated-response.service.js';
 
 
 const callAudioBuffers = new Map();
@@ -198,6 +198,14 @@ class CallAutomationService {
     async handleUserSpeech(waCallId, userText) {
         if (!userText || userText.trim().length === 0) return;
 
+        // Ignore non-speech sound effect tags from STT like "[clicking]", "[click]", "(music)"
+        const strippedText = userText.replace(/\[[^\]]*\]|\([^)]*\)/g, '').trim();
+        if (!strippedText || strippedText.length < 2) {
+            console.log(`[CallAutomation] Ignoring non-speech STT tag: "${userText}"`);
+            return;
+        }
+        userText = strippedText;
+
         if (aiProcessingLocks.get(waCallId)) {
             console.log(`[CallAutomation] AI already processing for ${waCallId}, dropping new input: "${userText}"`);
             return;
@@ -320,6 +328,10 @@ class CallAutomationService {
 
             if (aiResponse) {
                 console.log(`[CallAutomation] AI Response: ${aiResponse}`);
+                if (typeof webrtcService.setExpectingPhone === 'function') {
+                    const expectsPhone = /(নম্বর|নাম্বার|মোবাইল|ফোন)/i.test(aiResponse) && !/(অর্ডার নম্বর|ORD-)/i.test(aiResponse);
+                    webrtcService.setExpectingPhone(waCallId, expectsPhone);
+                }
 
                 const aiNode = agent.nodes.find(n => n.type === 'ai_info');
                 if (aiNode) {
@@ -781,6 +793,7 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
 
             const formData = new FormData();
             formData.append('model_id', 'scribe_v2');
+            formData.append('language_code', 'ben');
             formData.append('file', fs.createReadStream(audioFilePath), {
                 filename: `speech_${waCallId}.wav`,
                 contentType: 'audio/wav'
@@ -1081,6 +1094,23 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                 const liveRes = await getEcommerceLiveContext(agent.ecommerce, currentUserInput, historyForLookup);
                 if (liveRes?.matchedProduct) {
                     matchedProduct = liveRes.matchedProduct;
+                } else if (liveRes?.context) {
+                    // Fetch full product details (with variations!) for the top search hit
+                    const slugMatch = liveRes.context.match(/\/products\/([a-zA-Z0-9_-]+)/);
+                    if (slugMatch?.[1]) {
+                        matchedProduct = await getEcommerceLiveProduct(agent.ecommerce, slugMatch[1]);
+                        if (matchedProduct) {
+                            fullPrompt += `\n\n=== TOP MATCHED PRODUCT FULL DETAILS (INCLUDING VARIATIONS) ===\n${formatProductContext(matchedProduct, agent.ecommerce)}`;
+                        }
+                    }
+                }
+
+                if (matchedProduct) {
+                    const rawVars = matchedProduct.variations || matchedProduct.product_variations || [];
+                    const varSummary = rawVars.slice(0, 16).map(v => {
+                        const label = v.sku ? v.sku.replace(/^PROD-[A-Z0-9]+-/i, '').replace(/-/g, ' ') : (v.name || `Var #${v.id}`);
+                        return { id: v.id, label, price: v.sale_price || v.price, stock: v.stock };
+                    });
                     callLog.last_api_context = {
                         function_name: 'ecommerce_product_lookup',
                         fetched_at: new Date(),
@@ -1089,11 +1119,15 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                             name: matchedProduct.name,
                             price: matchedProduct.sale_price || matchedProduct.price,
                             slug: matchedProduct.slug,
-                            variations: matchedProduct.variations || matchedProduct.product_variations || []
+                            variations: varSummary
                         }
                     };
                     await callLog.save().catch(() => {});
+                } else if (callLog.last_api_context?.data?.slug && !matchedProduct) {
+                    // Keep existing product details in memory across turns (e.g. while collecting phone/address)
+                    matchedProduct = await getEcommerceLiveProduct(agent.ecommerce, callLog.last_api_context.data.slug).catch(() => null);
                 }
+
                 if (liveRes?.context) {
                     fullPrompt += `\n\n=== LIVE STORE DATA (USE THIS ACCURATELY) ===\n${liveRes.context}`;
                 }
@@ -1141,9 +1175,17 @@ Respond ONLY with a valid JSON object matching this exact schema:
     "variation": "size/color if mentioned"
   }
 }
-RULES FOR action="place_order":
-- Trigger action="place_order" ONLY when you have customer's Name, Phone Number, Delivery Address, AND a valid numeric product_id from store data.
-- If any required field is missing, set action="none" and politely ask ONLY for the missing detail in reply_text.`;
+RULES FOR action="place_order" (STRICT):
+- NEVER set action="place_order" in the same turn where you ask "কনফার্ম করে দেবো?" or ask for missing details!
+- Before placing ANY order, you MUST have ALL of these from the customer:
+  1) Exact product_id from LIVE STORE DATA or Data from ecommerce_product_lookup
+  2) Chosen Color / Size / Variation (if the product lists variations in Data from ecommerce_product_lookup, ask which color/size they want!)
+  3) Quantity (how many pieces they want)
+  4) Customer Full Name
+  5) Full 11-digit Mobile Number (if only partial digits were spoken, combine with digits from CONVERSATION HISTORY or politely ask for the remaining digits)
+  6) Full Delivery Address
+- If ANY of these 6 items is missing or the customer hasn't confirmed yet, set action="none" and politely ask ONLY for the next missing item!
+- NEVER place a duplicate order if an order was already placed in this call unless the customer explicitly asks to place a brand new separate order.`;
         }
 
         console.log(`[AI Prompt] Full prompt length: ${fullPrompt.length} chars (ecommerce: ${isEcommerceEnabled})`);
@@ -1193,8 +1235,13 @@ RULES FOR action="place_order":
                             const od = parsed.order_data;
                             const resolvedProductId = Number(od.product_id || matchedProduct?.id || callLog.last_api_context?.data?.id);
                             const resolvedPrice = Number(od.price || matchedProduct?.sale_price || matchedProduct?.price || callLog.last_api_context?.data?.price || 0);
+                            const alreadyOrderedThisProduct = (callLog.triggered_functions || []).some(
+                                tf => tf.function_name === 'place_ecommerce_order' && tf.result?.success && Number(tf.result?.order?.products?.[0]?.product_id || resolvedProductId) === resolvedProductId
+                            );
 
-                            if (resolvedProductId && od.name && od.phone && od.address) {
+                            if (alreadyOrderedThisProduct) {
+                                console.log(`[CallAutomation] Order already placed for product ${resolvedProductId} in this call, skipping duplicate order.`);
+                            } else if (resolvedProductId && od.name && od.phone && od.address) {
                                 try {
                                     let variationInfo = null;
                                     if (matchedProduct) {

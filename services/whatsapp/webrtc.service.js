@@ -226,10 +226,11 @@ class WebRTCManager extends EventEmitter {
     _processIncomingAudio(waCallId, samples, sampleRate, agent, callLog) {
         let audioBuffer = this.incomingAudioBuffers.get(waCallId);
 
-        if (!audioBuffer) {
+            if (!audioBuffer) {
             audioBuffer = {
                 frames: [],
                 preRoll: [],
+                speechTriggerCount: 0,
                 lastActivity: Date.now(),
                 isSpeaking: false,
                 silenceCount: 0,
@@ -240,9 +241,10 @@ class WebRTCManager extends EventEmitter {
 
         const rms = this.calculateRMS(samples);
 
-        const SPEECH_THRESHOLD = 180;
+        const SPEECH_THRESHOLD = 200;
         const SILENCE_THRESHOLD = 100;
         const PRE_ROLL_FRAMES = 15; // 150ms pre-roll to avoid clipping first syllable
+        const MIN_CONSECUTIVE_SPEECH_TO_TRIGGER = 5; // 50ms sustained audio to ignore [click] spikes
 
         if (audioBuffer.totalFramesCaptured % 100 === 0) {
             console.log(`[WebRTC] Debug - RMS: ${rms.toFixed(2)}, isSpeaking: ${audioBuffer.isSpeaking}, frames: ${audioBuffer.frames.length}, agentSpeaking: ${!!agentSpeaking.get(waCallId)}`);
@@ -251,19 +253,30 @@ class WebRTCManager extends EventEmitter {
         audioBuffer.totalFramesCaptured++;
 
         if (rms > SPEECH_THRESHOLD) {
-            if (!audioBuffer.isSpeaking && audioBuffer.preRoll.length > 0) {
-                audioBuffer.frames.push(...audioBuffer.preRoll);
-                audioBuffer.preRoll = [];
+            audioBuffer.speechTriggerCount++;
+            if (!audioBuffer.isSpeaking) {
+                audioBuffer.preRoll.push(new Int16Array(samples));
+                if (audioBuffer.preRoll.length > PRE_ROLL_FRAMES) {
+                    audioBuffer.preRoll.shift();
+                }
+                if (audioBuffer.speechTriggerCount >= MIN_CONSECUTIVE_SPEECH_TO_TRIGGER) {
+                    audioBuffer.isSpeaking = true;
+                    audioBuffer.silenceCount = 0;
+                    audioBuffer.frames.push(...audioBuffer.preRoll);
+                    audioBuffer.preRoll = [];
+                    audioBuffer.lastActivity = Date.now();
+                }
+            } else {
+                audioBuffer.silenceCount = 0;
+                audioBuffer.frames.push(new Int16Array(samples));
+                audioBuffer.lastActivity = Date.now();
             }
-            audioBuffer.isSpeaking = true;
-            audioBuffer.silenceCount = 0;
-            audioBuffer.frames.push(new Int16Array(samples));
-            audioBuffer.lastActivity = Date.now();
 
-            if (audioBuffer.frames.length % 50 === 0) {
+            if (audioBuffer.isSpeaking && audioBuffer.frames.length % 50 === 0) {
                 console.log(`[WebRTC] Capturing speech... Frames collected: ${audioBuffer.frames.length}`);
             }
         } else if (rms < SILENCE_THRESHOLD && audioBuffer.isSpeaking) {
+            audioBuffer.speechTriggerCount = 0;
             audioBuffer.silenceCount++;
             // Keep trailing silence frames briefly for natural STT endpointing
             if (audioBuffer.silenceCount <= 15) {
@@ -271,7 +284,8 @@ class WebRTCManager extends EventEmitter {
             }
 
             const MIN_SPEECH_FRAMES = 30; // 300ms minimum speech
-            const END_OF_SPEECH_SILENCE_FRAMES = 55; // 550ms natural pause
+            const connObj = this.connections.get(waCallId);
+            const END_OF_SPEECH_SILENCE_FRAMES = connObj?.expectingPhone ? 105 : 42; // 1.05s for phone digits, 420ms normal
 
             if (audioBuffer.silenceCount >= END_OF_SPEECH_SILENCE_FRAMES && audioBuffer.frames.length >= MIN_SPEECH_FRAMES) {
                 if (agentSpeaking.get(waCallId)) {
@@ -301,6 +315,7 @@ class WebRTCManager extends EventEmitter {
                 audioBuffer.silenceCount = 0;
             }
         } else {
+            audioBuffer.speechTriggerCount = 0;
             if (audioBuffer.isSpeaking && rms >= SILENCE_THRESHOLD) {
                 audioBuffer.frames.push(new Int16Array(samples));
                 audioBuffer.lastActivity = Date.now();
@@ -378,6 +393,11 @@ class WebRTCManager extends EventEmitter {
         return buffer;
     }
 
+
+    setExpectingPhone(waCallId, expecting) {
+        const conn = this.connections.get(waCallId);
+        if (conn) conn.expectingPhone = Boolean(expecting);
+    }
 
     async _processSpeech(waCallId, agent, callLog, opusFrames) {
         speechProcessing.set(waCallId, true);

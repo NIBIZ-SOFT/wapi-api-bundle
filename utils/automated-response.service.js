@@ -411,9 +411,22 @@ export const extractSearchQueries = (text) => {
         });
     }
 
-    // 3. Stop words in Banglish, Bengali, and English
-    const stopWordsRegex = /\b(hi|hello|salam|assalamu\s+alaikum|kemon\s+achen|bhai|vai|bro|apnader|kache|ki|er|price|dam|koto|ache|ase|asa|achhe|dekte|dekhan|chai|order|korbo|amar|lagbe|eta|eita|aita|ata|oita|please|details|bolun|janan|nibo|nibi|hobe|available|stock|ace|tai|na|ha|ji)\b/gi;
-    const bengaliStopWordsRegex = /[\s]*(আছে|দাম|কত|এইটা|এটা|ওটা|কি|ভাই|আপনাদের|কাছে|দেখান|দেখতে|চাই|অর্ডার|করবো|প্লিজ|বলুন|জানান|নিতে|হবে|স্টক)[\s]*/g;
+    // 3. Extract pure English phrases/words (crucial for mixed Bengali+English queries like "casual blazer আছে?")
+    const englishMatches = text.match(/[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z][a-zA-Z0-9-]*)*/g);
+    if (englishMatches) {
+        englishMatches.forEach(em => {
+            const cleanEn = em.trim();
+            if (cleanEn.length > 2) queries.push(cleanEn);
+            const parts = cleanEn.split(/\s+/).filter(w => w.length > 2);
+            if (parts.length > 1) {
+                parts.forEach(p => queries.push(p));
+            }
+        });
+    }
+
+    // 4. Stop words in Banglish, Bengali, and English
+    const stopWordsRegex = /\b(hi|hello|salam|assalamu\s+alaikum|kemon\s+achen|bhai|vai|bro|apnader|tomader|kache|ki|er|price|dam|koto|ache|ase|asa|achhe|dekte|dekhan|chai|order|korbo|amar|lagbe|eta|eita|aita|ata|oita|please|details|bolun|janan|nibo|nibi|hobe|available|stock|ace|tai|na|ha|ji)\b/gi;
+    const bengaliStopWordsRegex = /[\s]*(আছে|দাম|কত|এইটা|এটা|ওটা|কি|কী|ভাই|আপনাদের|তোমাদের|কাছে|জন্য|কোন|দেখান|দেখতে|দেখলাম|দেখছি|চাই|অর্ডার|করবো|করতে|প্লিজ|বলুন|জানান|নিতে|নিব|নিবো|লাগবে|হবে|স্টক|পাওয়া|যায়|আমাকে|একটু|দাও|দিন)[\s]*/g;
 
     const cleanedText = text
         .replace(stopWordsRegex, ' ')
@@ -858,17 +871,7 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
             }
         };
 
-        // 2a. Fetch from matched categories first (most accurate for Bengali/category queries!)
-        for (const catId of intent.matchedCategoryIds.slice(0, 3)) {
-            try {
-                const res = await axios.get(`${base}${searchPath}?category_id=${catId}&limit=40`, { timeout: 5000 });
-                addCandidates(res.data?.data || []);
-            } catch (e) {
-                console.error(`[Ecommerce Live Context] Error fetching category ${catId}:`, e.message);
-            }
-        }
-
-        // 2b. Also run keyword search using translated English terms + extracted queries
+        // 2a & 2b. Fetch category products and keyword searches IN PARALLEL for low latency
         let queriesToTry = [...intent.englishTerms, ...extractSearchQueries(incomingText)];
         queriesToTry = [...new Set(queriesToTry.filter(q => q && q.length > 2))];
 
@@ -885,15 +888,24 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
             }
         }
 
-        for (const q of queriesToTry.slice(0, 4)) {
-            if (candidateProducts.length >= 40) break;
-            try {
-                const res = await axios.get(`${base}${searchPath}?search=${encodeURIComponent(q)}`, { timeout: 5000 });
-                addCandidates(res.data?.data || []);
-            } catch (e) {
-                console.error('[Ecommerce Live Context] Error searching products:', e.message);
-            }
+        const fetchPromises = [];
+        for (const catId of intent.matchedCategoryIds.slice(0, 2)) {
+            fetchPromises.push(
+                axios.get(`${base}${searchPath}?category_id=${catId}&limit=40`, { timeout: 4500 })
+                    .then(res => res.data?.data || [])
+                    .catch(() => [])
+            );
         }
+        for (const q of queriesToTry.slice(0, 4)) {
+            fetchPromises.push(
+                axios.get(`${base}${searchPath}?search=${encodeURIComponent(q)}`, { timeout: 4500 })
+                    .then(res => res.data?.data || [])
+                    .catch(() => [])
+            );
+        }
+
+        const resultsArrays = await Promise.all(fetchPromises);
+        resultsArrays.forEach(arr => addCandidates(arr));
 
         if (candidateProducts.length > 0) {
             // Score candidates by gender, winter/category match, and keyword relevance
