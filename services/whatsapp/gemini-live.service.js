@@ -604,6 +604,16 @@ class GeminiLiveService {
         }
     }
 
+    async speakPersonalizedGreeting(waCallId, fallbackWelcomeText, callLog) {
+        const entry = this.sessions.get(waCallId);
+        if (!entry || entry.closed || !entry.session) return;
+
+        console.log(`[GeminiLive][TTS] Sending personalized returning-caller greeting for ${waCallId}`);
+        entry.session.sendRealtimeInput({
+            text: `A returning customer just answered the call! Using the UNIFIED CUSTOMER MEMORY in your system instructions (their name, recent call/chat topic, or past order if available), greet them warmly in 1-2 short natural Bengali sentences like a human who personally recognizes them. Base your tone on: "${fallbackWelcomeText}". Keep it concise and inviting—for example mention their name and briefly ask if they're calling about their last topic/product/order or something new.`
+        });
+    }
+
     async speakText(waCallId, text, agent, callLog) {
         if (!text || !text.trim()) return;
 

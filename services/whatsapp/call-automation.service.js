@@ -66,9 +66,10 @@ class CallAutomationService {
 
                         console.log(`[CallAutomation] Audio buffer initialized for call ${waCallId}`);
 
+                        let unifiedMemory = '';
                         if (USE_GEMINI_LIVE) {
                             try {
-                                const unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
+                                unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
                                 await geminiLiveService.startSession(waCallId, agent, callLog, {
                                     unifiedMemory,
                                     onHangupDetected: async (keyword) => {
@@ -85,20 +86,24 @@ class CallAutomationService {
                                         }, 2500);
                                     }
                                 });
-                                console.log(`[CallAutomation] Gemini 4 Live session started for ${waCallId} (ElevenLabs disabled)`);
+                                console.log(`[CallAutomation] Gemini 4 Live session started for ${waCallId} (memoryLen=${unifiedMemory.length}, ElevenLabs disabled)`);
                             } catch (liveErr) {
                                 console.error(`[CallAutomation] Failed to start Gemini 4 Live session for ${waCallId}:`, liveErr.message);
                             }
                         }
 
                         if (agent.welcome_message) {
-                            console.log(`[Welcome] Playing welcome message: ${agent.welcome_message}`);
-                            await this.processTTS(agent, agent.welcome_message, callLog, waCallId);
+                            console.log(`[Welcome] Playing welcome message (personalized=${Boolean(unifiedMemory)})`);
+                            if (USE_GEMINI_LIVE && unifiedMemory && geminiLiveService.hasActiveSession(waCallId)) {
+                                await geminiLiveService.speakPersonalizedGreeting(waCallId, agent.welcome_message, callLog);
+                            } else {
+                                await this.processTTS(agent, agent.welcome_message, callLog, waCallId);
+                            }
 
                             callLog.nodes_executed.push({
                                 node_id: 'welcome_auto',
                                 executed_at: new Date(),
-                                response: { text: agent.welcome_message }
+                                response: { text: agent.welcome_message, personalized: Boolean(unifiedMemory) }
                             });
                             await callLog.save();
                         }
@@ -924,14 +929,14 @@ class CallAutomationService {
                 Contact.findById(callLog.contact_id).lean(),
                 Message.find({ contact_id: callLog.contact_id, deleted_at: null })
                     .sort({ wa_timestamp: -1 })
-                    .limit(10)
+                    .limit(12)
                     .lean(),
                 WhatsappCallLog.find({
                     contact_id: callLog.contact_id,
                     ...(callLog._id ? { _id: { $ne: callLog._id } } : {})
                 })
-                    .sort({ created_at: -1 })
-                    .limit(4)
+                    .sort({ start_time: -1, created_at: -1 })
+                    .limit(5)
                     .lean()
             ]);
 
@@ -940,16 +945,19 @@ class CallAutomationService {
             if (contact) {
                 const rawPhone = String(contact.phone_number || '');
                 const localPhone = rawPhone.startsWith('880') && rawPhone.length === 13 ? rawPhone.slice(2) : rawPhone;
-                parts.push(`Caller Profile: Name="${contact.name || 'Unknown'}", WhatsApp Number="${localPhone || rawPhone}"`);
+                parts.push(`Caller Profile: Name="${contact.name || 'Unknown'}", WhatsApp Number="${localPhone || rawPhone}", Total Previous Calls=${prevCalls?.length || 0}, Total Recent Chat Messages=${recentMsgs?.length || 0}`);
             }
 
-            // Collect past orders from previous calls
+            // Collect past orders from previous calls (including item details if available)
             const pastOrders = [];
             for (const pc of (prevCalls || [])) {
                 for (const tf of (pc.triggered_functions || [])) {
                     if (tf.function_name === 'place_ecommerce_order' && tf.result?.success && tf.result?.order) {
                         const o = tf.result.order;
-                        pastOrders.push(`Order #${o.order_number || o.id}: Name=${o.name || ''}, Phone=${o.contact_number || ''}, Address=${o.shipping_address || ''}, Total=৳${o.total_amount || o.total || ''}, Status=${o.status || 'pending'}`);
+                        const items = Array.isArray(o.products)
+                            ? o.products.map(it => it.name || it.product_name || `Product#${it.product_id}`).join(', ')
+                            : '';
+                        pastOrders.push(`Order #${o.order_number || o.id}: ${items ? `Items=[${items}], ` : ''}Name=${o.name || ''}, Phone=${o.contact_number || ''}, Address=${o.shipping_address || ''}, Total=৳${o.total_amount || o.total || ''}, Status=${o.status || 'pending'}`);
                     }
                 }
             }
@@ -957,13 +965,13 @@ class CallAutomationService {
                 parts.push(`Previous Orders Placed:\n- ${pastOrders.join('\n- ')}`);
             }
 
-            // Previous call transcripts (most recent 2 calls)
+            // Previous call transcripts (most recent 3 calls, last 8 lines each)
             const prevCallSnippets = (prevCalls || [])
                 .filter(c => c.transcription && c.transcription.trim())
-                .slice(0, 2)
+                .slice(0, 3)
                 .reverse()
                 .map((c, idx) => {
-                    const lines = c.transcription.trim().split('\n').slice(-6).join(' | ');
+                    const lines = c.transcription.trim().split('\n').slice(-8).join(' | ');
                     return `Previous Call ${idx + 1}: ${lines}`;
                 });
             if (prevCallSnippets.length > 0) {
@@ -982,7 +990,7 @@ class CallAutomationService {
             }
 
             if (parts.length === 0) return '';
-            return `\n\n=== UNIFIED CUSTOMER MEMORY (CALL + WHATSAPP CHAT + PAST ORDERS) ===\n${parts.join('\n\n')}\nMEMORY RULE: You ALREADY know the customer's WhatsApp Number, Name, Address, Past Orders, and Chat History shown above! NEVER say "আগের কলের তথ্য সেভ থাকে না" or ask them to repeat a number/address you already have above. Confirm warmly instead (e.g. "আপনার এই নম্বর আর আগের ঠিকানায় পাঠাবো নাকি অন্য ঠিকানা দেবেন?")!`;
+            return `\n\n=== UNIFIED CUSTOMER MEMORY (CALL + WHATSAPP CHAT + PAST ORDERS) ===\n${parts.join('\n\n')}\nHUMAN MEMORY & RECOGNITION RULE (VERY IMPORTANT):\n- You recognize this caller by their phone number and name shown above! Talk like a warm, attentive human assistant who personally remembers them.\n- Remember what they asked or ordered in previous calls AND WhatsApp chats.\n- If they have past orders, naturally reference them when helpful (e.g., "আগেরবার আপনি [পণ্য] অর্ডার করেছিলেন, এবারও কি ওটাই নিবেন নাকি নতুন কিছু দেখছেন?") and confirm their saved phone/address instead of asking them to repeat it.\n- If they recently chatted on WhatsApp or called about a product, smoothly continue that conversation!\n- NEVER say "আগের কলের তথ্য সেভ থাকে না" or act like a stranger when memory exists above.`;
         } catch (err) {
             console.warn('[CallAutomation] Failed to load unified customer memory:', err.message);
             return '';
