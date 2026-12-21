@@ -441,41 +441,56 @@ class GeminiLiveService {
                     result = await this._sendWhatsAppProductCards(entry, args || {});
                 } else if (name === 'place_ecommerce_order') {
                     const od = args || {};
-                    let variationInfo = null;
-                    if (entry.lastMatchedProduct) {
-                        variationInfo = resolveProductVariation(entry.lastMatchedProduct, od.variation || '', od);
-                    }
-                    const orderRes = await placeEcommerceOrder(agent.ecommerce, {
-                        name: od.name,
-                        phone: String(od.phone || '').replace(/[^\d+]/g, ''),
-                        address: od.address,
-                        area: od.area || 'Inside Dhaka',
-                        shipping_cost: Number(od.shipping_cost) || agent.ecommerce.shipping_inside_dhaka || 80,
-                        notes: `Placed via Gemini 4 Live Voice Call (${waCallId})`,
-                        products: [{
-                            product_id: Number(od.product_id),
-                            ...(variationInfo?.variationId ? { product_variation_id: variationInfo.variationId } : {}),
-                            ...(variationInfo?.snapshot ? { variation_snapshot: variationInfo.snapshot } : {}),
-                            quantity: Number(od.quantity) || 1,
-                            price: Number(od.price)
-                        }]
-                    });
+                    const qty = Number(od.quantity);
+                    if (!qty || qty < 1) {
+                        result = { success: false, error: 'MISSING_QUANTITY: Please ask the customer how many pieces (quantity) they want before placing the order.' };
+                    } else {
+                        let variationInfo = null;
+                        const targetProd = entry.lastMatchedProduct;
+                        let vars = targetProd?.variations;
+                        if (typeof vars === 'string') {
+                            try { vars = JSON.parse(vars); } catch (_) { vars = []; }
+                        }
+                        const hasVariations = Array.isArray(vars) && vars.length > 0;
+                        if (hasVariations && (!od.variation || !String(od.variation).trim())) {
+                            result = { success: false, error: 'MISSING_VARIATION: This product has multiple color/size variations. Please ask the customer which exact color/size they want before placing the order.' };
+                        } else {
+                            if (targetProd) {
+                                variationInfo = resolveProductVariation(targetProd, od.variation || '', od);
+                            }
+                            const orderRes = await placeEcommerceOrder(agent.ecommerce, {
+                                name: od.name,
+                                phone: String(od.phone || '').replace(/[^\d+]/g, ''),
+                                address: od.address,
+                                area: od.area || 'Inside Dhaka',
+                                shipping_cost: Number(od.shipping_cost) || agent.ecommerce.shipping_inside_dhaka || 80,
+                                notes: `Placed via Gemini 4 Live Voice Call (${waCallId})`,
+                                products: [{
+                                    product_id: Number(od.product_id),
+                                    ...(variationInfo?.variationId ? { product_variation_id: variationInfo.variationId } : {}),
+                                    ...(variationInfo?.snapshot ? { variation_snapshot: variationInfo.snapshot } : {}),
+                                    quantity: qty,
+                                    price: Number(od.price)
+                                }]
+                            });
 
-                    const freshCallLog = callLog?._id ? await WhatsappCallLog.findById(callLog._id) : null;
-                    if (freshCallLog) {
-                        freshCallLog.triggered_functions = freshCallLog.triggered_functions || [];
-                        freshCallLog.triggered_functions.push({
-                            function_id: 'valokichu_place_order',
-                            function_name: 'place_ecommerce_order',
-                            matched_keyword: 'gemini_live_order',
-                            triggered_at: new Date(),
-                            executed_at: new Date(),
-                            result: orderRes
-                        });
-                        await freshCallLog.save().catch(() => {});
-                    }
+                            const freshCallLog = callLog?._id ? await WhatsappCallLog.findById(callLog._id) : null;
+                            if (freshCallLog) {
+                                freshCallLog.triggered_functions = freshCallLog.triggered_functions || [];
+                                freshCallLog.triggered_functions.push({
+                                    function_id: 'valokichu_place_order',
+                                    function_name: 'place_ecommerce_order',
+                                    matched_keyword: 'gemini_live_order',
+                                    triggered_at: new Date(),
+                                    executed_at: new Date(),
+                                    result: orderRes
+                                });
+                                await freshCallLog.save().catch(() => {});
+                            }
 
-                    result = orderRes;
+                            result = orderRes;
+                        }
+                    }
                 }
             } catch (err) {
                 console.error(`[GeminiLive][Tool] ${name} failed:`, err.message);
@@ -552,7 +567,18 @@ class GeminiLiveService {
                 const link = storeUrl ? `${storeUrl}/products/${p.slug}` : p.slug;
                 const imageUrl = resolveProductImageUrl(p, agent.ecommerce);
                 const header = i === 0 && note ? `${note}\n\n` : '';
-                const caption = `${header}🛍️ *${p.name}*\n💰 দাম: ${curr}${price}\n🔗 লিংক: ${link}\n\nকাইন্ডলি দেখে জানান কোন কালার/সাইজটি নিতে চান!`;
+                let vars = p.variations;
+                if (typeof vars === 'string') {
+                    try { vars = JSON.parse(vars); } catch (_) { vars = []; }
+                }
+                const colors = [...new Set((Array.isArray(vars) ? vars : []).map(v => (v.color || '').trim()).filter(Boolean))];
+                const sizes = [...new Set((Array.isArray(vars) ? vars : []).map(v => (v.attributes?.Size || v.size || '').trim()).filter(Boolean))];
+                const varLines = [];
+                if (colors.length > 0) varLines.push(`🎨 কালার: ${colors.slice(0, 10).join(', ')}`);
+                if (sizes.length > 0) varLines.push(`📏 সাইজ: ${sizes.slice(0, 10).join(', ')}`);
+                const varBlock = varLines.length > 0 ? `\n${varLines.join('\n')}` : '';
+
+                const caption = `${header}🛍️ *${p.name}*\n💰 দাম: ${curr}${price}${varBlock}\n🔗 লিংক: ${link}\n\nকাইন্ডলি দেখে জানান কোন ${varLines.length > 0 ? 'কালার/সাইজটি' : 'প্রোডাক্টটি'} এবং কয় পিস নিতে চান!`;
 
                 await unifiedWhatsAppService.sendMessage(agent.user_id, {
                     whatsappPhoneNumber: phoneDoc,
@@ -602,6 +628,16 @@ class GeminiLiveService {
                 console.error(`[GeminiLive] Failed to send audio chunk for ${waCallId}:`, err.message);
             }
         }
+    }
+
+    async speakPersonalizedGreeting(waCallId, fallbackWelcomeText, callLog) {
+        const entry = this.sessions.get(waCallId);
+        if (!entry || entry.closed || !entry.session) return;
+
+        console.log(`[GeminiLive][TTS] Sending instant natural CS greeting for ${waCallId}`);
+        entry.session.sendRealtimeInput({
+            text: `The call JUST connected right now! Answer IMMEDIATELY like a real, warm Bangladeshi customer service agent picking up the phone. Say 1 very short natural sentence in Bengali (e.g. if you know their name from UNIFIED CUSTOMER MEMORY: "জি [নাম] ভাই/স্যার, ভালোকিছু থেকে বলছি—বলুন!"; or if unknown: "জি স্যার, ভালোকিছু থেকে বলছি—বলুন!"). Keep it super brief and human. Do NOT say robotic phrases like "আমি আপনাকে কীভাবে সহায়তা করতে পারি?" or "আমি আপনাকে কী সাহায্য করতে পারি?". Context reference: "${fallbackWelcomeText}".`
+        });
     }
 
     async speakPersonalizedGreeting(waCallId, fallbackWelcomeText, callLog) {

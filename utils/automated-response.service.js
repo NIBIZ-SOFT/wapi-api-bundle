@@ -973,7 +973,13 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
             });
 
             scored.sort((a, b) => b.score - a.score);
-            const topProducts = scored.slice(0, 5).map(s => s.product);
+            // STRICT RELEVANCE FILTER: When the user searched for specific core product noun(s) (e.g. "blazer"),
+            // and at least one product matched them (score >= 25), NEVER pad the results with unrelated items!
+            const strongMatches = coreMatchWords.length > 0
+                ? scored.filter(s => s.score >= 25)
+                : [];
+            const filteredScored = strongMatches.length > 0 ? strongMatches : scored;
+            const topProducts = filteredScored.slice(0, 5).map(s => s.product);
             const curr = ecommerceConfig.currency || '৳';
             const productList = topProducts.map((p, idx) =>
                 `${idx + 1}. [ID: ${p.id}] ${p.name.trim()} — Price: ${curr}${p.sale_price || p.price}\n   Link: ${ecommerceConfig.store_url ? `${ecommerceConfig.store_url.replace(/\/$/, '')}/products/${p.slug}` : p.slug}`
@@ -1577,7 +1583,17 @@ ${trackUrl || hotline ? `6. ORDER TRACKING & SUPPORT:
                             const imgUrl = resolveProductImageUrl(prod, ecommerce);
                             const price = prod.sale_price || prod.price;
                             const link = storeUrl ? `${storeUrl}/products/${prod.slug}` : prod.slug;
-                            const cardCaption = `🛍️ *${prod.name}*\n💰 দাম: ${curr}${price}\n🔗 লিংক: ${link}`;
+                            let vars = prod.variations;
+                            if (typeof vars === 'string') {
+                                try { vars = JSON.parse(vars); } catch (_) { vars = []; }
+                            }
+                            const colors = [...new Set((Array.isArray(vars) ? vars : []).map(v => (v.color || '').trim()).filter(Boolean))];
+                            const sizes = [...new Set((Array.isArray(vars) ? vars : []).map(v => (v.attributes?.Size || v.size || '').trim()).filter(Boolean))];
+                            const varLines = [];
+                            if (colors.length > 0) varLines.push(`🎨 কালার: ${colors.slice(0, 10).join(', ')}`);
+                            if (sizes.length > 0) varLines.push(`📏 সাইজ: ${sizes.slice(0, 10).join(', ')}`);
+                            const varBlock = varLines.length > 0 ? `\n${varLines.join('\n')}` : '';
+                            const cardCaption = `🛍️ *${prod.name}*\n💰 দাম: ${curr}${price}${varBlock}\n🔗 লিংক: ${link}`;
 
                             if (isOmnichannel) {
                                 await sendOmnichannelMessageHelper({
