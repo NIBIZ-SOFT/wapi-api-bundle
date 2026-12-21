@@ -1000,6 +1000,39 @@ export const handleIncomingMessage = async (req, res, io = null) => {
 
     const resolvedSenderNumber = message.from || contactDoc.phone_number || waBsuid || message.from_user_id || 'unknown';
 
+    // Permanently cache CTWA / referral media locally so temporary Meta fbcdn.net URLs never expire!
+    if (message.referral && (message.referral.image_url || message.referral.thumbnail_url)) {
+      const refUrl = message.referral.image_url || message.referral.thumbnail_url;
+      if (typeof refUrl === 'string' && /^https?:\/\//i.test(refUrl)) {
+        try {
+          const [{ default: fsMod }, { default: pathMod }, { default: axiosMod }] = await Promise.all([
+            import('fs'),
+            import('path'),
+            import('axios')
+          ]);
+          const refDir = pathMod.join(process.cwd(), 'uploads', 'whatsapp', 'referrals');
+          if (!fsMod.existsSync(refDir)) fsMod.mkdirSync(refDir, { recursive: true });
+
+          const safeId = String(message.referral.source_id || message.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '');
+          const imgRes = await axiosMod.get(refUrl, { responseType: 'arraybuffer', timeout: 8000 });
+          const ct = String(imgRes.headers?.['content-type'] || 'image/jpeg').toLowerCase();
+          const ext = ct.includes('png') ? 'png' : ct.includes('webp') ? 'webp' : ct.includes('gif') ? 'gif' : 'jpg';
+          const filename = `ctwa_${safeId}.${ext}`;
+          const filePath = pathMod.join(refDir, filename);
+          if (!fsMod.existsSync(filePath)) {
+            fsMod.writeFileSync(filePath, Buffer.from(imgRes.data));
+          }
+          const localRefUrl = `/uploads/whatsapp/referrals/${filename}`;
+          message.referral.original_image_url = refUrl;
+          if (message.referral.image_url) message.referral.image_url = localRefUrl;
+          if (message.referral.thumbnail_url) message.referral.thumbnail_url = localRefUrl;
+          console.log(`[Webhook] Cached CTWA referral image locally: ${localRefUrl}`);
+        } catch (cacheErr) {
+          console.warn('[Webhook] Could not cache CTWA referral image locally:', cacheErr.message);
+        }
+      }
+    }
+
     const messageDoc = await Message.create({
       sender_number: resolvedSenderNumber,
       sender_id: resolvedSenderNumber,
