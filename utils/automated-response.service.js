@@ -505,7 +505,7 @@ export const resolveProductVariation = (productDetails, userText, aiOrderData) =
 
         // 2. Auto-match from user's conversation text and variation_snapshot
         let combinedText = `${resolvedSnapshot || ''} ${userText || ''}`.toLowerCase();
-        
+
         const BENGALI_COLORS = {
             'হলুদ': 'yellow',
             'কালো': 'black',
@@ -1022,7 +1022,7 @@ export const getCustomApiLiveContext = async (customApiConfig, incomingText) => 
         const endpoint = customApiConfig.lookup_endpoint.startsWith('/') ? customApiConfig.lookup_endpoint : `/${customApiConfig.lookup_endpoint}`;
         const delimiter = endpoint.includes('?') ? '&' : '?';
         const url = `${base}${endpoint}${delimiter}q=${encodeURIComponent(incomingText)}`;
-        
+
         const headers = {
             'Accept': 'application/json',
             ...(customApiConfig.headers || {})
@@ -1205,7 +1205,7 @@ export const sendAutomatedReply = async (params) => {
                         }
 
                         const handoffMessage = chatbot.handoff_message || "I'm connecting you with a human agent now. Someone will be with you shortly.";
-                        
+
                         if (isOmnichannel) {
                             await sendOmnichannelMessageHelper({
                                 contactDoc,
@@ -1345,7 +1345,7 @@ The JSON must have the following keys:
 
 5. CORPORATE TONE & ADDRESSING (CRITICAL):
    - Always maintain a professional, polite, and corporate customer service tone at all times.
-   - Address the customer respectfully as "স্যার" (Sir) or "[Name] স্যার" (e.g. "মোনায়েম স্যার").
+   - Address the customer respectfully as "স্যার" (Sir) or "[Name] স্যার" (e.g. "স্যার").
    - NEVER use informal words like "ভাই" (bhai), "ভাইয়া" (bhaiya), "আপু" (apu), "দাদা", "দোস্ত", etc.!
    - Always use formal Bengali honorifics like "আপনি", "আপনার", "করবেন", "জানাবেন", etc.
 ${trackUrl || hotline ? `6. ORDER TRACKING & SUPPORT:
@@ -1380,7 +1380,7 @@ ${trackUrl || hotline ? `6. ORDER TRACKING & SUPPORT:
 
                 let aiResponseText = await callAIModel(userId, chatbot.ai_model, chatbot.api_key, fullPrompt);
                 let aiResponseObj;
-                
+
                 try {
                     const cleanJsonStr = aiResponseText.replace(/^```json/im, '').replace(/^```/im, '').replace(/```$/m, '').trim();
                     aiResponseObj = JSON.parse(cleanJsonStr);
@@ -1413,7 +1413,7 @@ ${trackUrl || hotline ? `6. ORDER TRACKING & SUPPORT:
                     try {
                         const { default: GoogleAccount } = await import('../models/google-account.model.js');
                         const { getCalendarClient } = await import('./google-api-helper.js');
-                        
+
                         const googleAccount = await GoogleAccount.findOne({ user_id: userId, status: 'active', deleted_at: null });
                         if (googleAccount) {
                             const calendarClient = await getCalendarClient(googleAccount._id);
