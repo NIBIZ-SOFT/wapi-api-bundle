@@ -878,7 +878,8 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
             'ladies', 'lady', 'gents', 'gent', 'boy', 'boys', 'girl', 'girls',
             'for', 'the', 'and', 'with', 'best', 'new', 'good', 'nice', 'show',
             'price', 'available', 'have', 'want', 'need', 'find', 'search', 'looking',
-            'winter', 'summer', 'item', 'items', 'product', 'products', 'collection'
+            'winter', 'summer', 'item', 'items', 'product', 'products', 'collection',
+            'casual', 'formal', 'fashionable', 'stylish', 'premium', 'classic', 'modern', 'trendy', 'original'
         ]);
 
         const expandQueryTokens = (rawList) => {
