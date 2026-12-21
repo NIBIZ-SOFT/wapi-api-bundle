@@ -993,7 +993,9 @@ class CallAutomationService {
         const { prompt, training_url, include_concise_instruction } = agent.ai_config || {};
 
         let modelId = agent.ai_config?.model_id || 'gemini-3.5-flash-lite';
-        if (modelId.includes('2.5-flash-lite') || modelId.includes('1.5-flash')) {
+        if (modelId === 'gemini-4-live' || modelId.includes('live')) {
+            modelId = 'gemini-3.5-flash-lite';
+        } else if (modelId.includes('2.5-flash-lite') || modelId.includes('1.5-flash')) {
             modelId = 'gemini-3.5-flash-lite';
         } else if (modelId.includes('2.5-flash') || modelId.includes('1.5-pro')) {
             modelId = 'gemini-3.8-flash';
