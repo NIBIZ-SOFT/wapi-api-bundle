@@ -59,7 +59,7 @@ class WhatsappCallingService {
             sdp: sdpAnswer
         });
 
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise(resolve => setTimeout(resolve, 250));
 
         return this.sendCallEvent(phoneNumberId, callId, 'ACCEPT', {
             sdp_type: 'answer',

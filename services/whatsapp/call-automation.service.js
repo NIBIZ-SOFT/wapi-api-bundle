@@ -51,7 +51,41 @@ class CallAutomationService {
                         }
 
                         console.log(`Answering call ${waCallId} from ${contactNumber}`);
-                        await whatsappCallingService.answerCall(phoneNumberId, waCallId, session.sdp, agent, contact, callLog);
+
+                        // Pre-connect Gemini 4 Live & load unified memory IN PARALLEL with WhatsApp WebRTC answerCall
+                        // so the agent speaks INSTANTLY the moment the call connects (zero awkward dead air!).
+                        let unifiedMemory = '';
+                        const prepareLivePromise = USE_GEMINI_LIVE
+                            ? (async () => {
+                                try {
+                                    unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
+                                    await geminiLiveService.startSession(waCallId, agent, callLog, {
+                                        unifiedMemory,
+                                        onHangupDetected: async (keyword) => {
+                                            const farewell = agent.hangup_config?.farewell_message || 'ধন্যবাদ, ভালো থাকবেন! আসসালামু আলাইকুম।';
+                                            await geminiLiveService.speakText(waCallId, farewell, agent, callLog);
+                                            setTimeout(async () => {
+                                                try {
+                                                    await whatsappCallingService.terminateCall(callLog.phone_number_id, waCallId);
+                                                } catch (e) {
+                                                    console.error('[GeminiLive] Error terminating call after hangup trigger:', e.message);
+                                                }
+                                                geminiLiveService.closeSession(waCallId);
+                                                await this.terminateCall(callLog);
+                                            }, 2500);
+                                        }
+                                    });
+                                    console.log(`[CallAutomation] Gemini 4 Live pre-connected for ${waCallId} (memoryLen=${unifiedMemory.length})`);
+                                } catch (liveErr) {
+                                    console.error(`[CallAutomation] Failed to pre-connect Gemini 4 Live for ${waCallId}:`, liveErr.message);
+                                }
+                            })()
+                            : Promise.resolve();
+
+                        await Promise.all([
+                            whatsappCallingService.answerCall(phoneNumberId, waCallId, session.sdp, agent, contact, callLog),
+                            prepareLivePromise
+                        ]);
 
                         callLog.status = 'answered';
                         await callLog.save();
@@ -66,35 +100,9 @@ class CallAutomationService {
 
                         console.log(`[CallAutomation] Audio buffer initialized for call ${waCallId}`);
 
-                        let unifiedMemory = '';
-                        if (USE_GEMINI_LIVE) {
-                            try {
-                                unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
-                                await geminiLiveService.startSession(waCallId, agent, callLog, {
-                                    unifiedMemory,
-                                    onHangupDetected: async (keyword) => {
-                                        const farewell = agent.hangup_config?.farewell_message || 'Thank you for calling. Goodbye!';
-                                        await geminiLiveService.speakText(waCallId, farewell, agent, callLog);
-                                        setTimeout(async () => {
-                                            try {
-                                                await whatsappCallingService.terminateCall(callLog.phone_number_id, waCallId);
-                                            } catch (e) {
-                                                console.error('[GeminiLive] Error terminating call after hangup trigger:', e.message);
-                                            }
-                                            geminiLiveService.closeSession(waCallId);
-                                            await this.terminateCall(callLog);
-                                        }, 2500);
-                                    }
-                                });
-                                console.log(`[CallAutomation] Gemini 4 Live session started for ${waCallId} (memoryLen=${unifiedMemory.length}, ElevenLabs disabled)`);
-                            } catch (liveErr) {
-                                console.error(`[CallAutomation] Failed to start Gemini 4 Live session for ${waCallId}:`, liveErr.message);
-                            }
-                        }
-
                         if (agent.welcome_message) {
-                            console.log(`[Welcome] Playing welcome message (personalized=${Boolean(unifiedMemory)})`);
-                            if (USE_GEMINI_LIVE && unifiedMemory && geminiLiveService.hasActiveSession(waCallId)) {
+                            console.log(`[Welcome] Playing instant greeting (personalized=${Boolean(unifiedMemory)})`);
+                            if (USE_GEMINI_LIVE && geminiLiveService.hasActiveSession(waCallId)) {
                                 await geminiLiveService.speakPersonalizedGreeting(waCallId, agent.welcome_message, callLog);
                             } else {
                                 await this.processTTS(agent, agent.welcome_message, callLog, waCallId);

@@ -608,9 +608,9 @@ class GeminiLiveService {
         const entry = this.sessions.get(waCallId);
         if (!entry || entry.closed || !entry.session) return;
 
-        console.log(`[GeminiLive][TTS] Sending personalized returning-caller greeting for ${waCallId}`);
+        console.log(`[GeminiLive][TTS] Sending instant natural CS greeting for ${waCallId}`);
         entry.session.sendRealtimeInput({
-            text: `A returning customer just answered the call! Using the UNIFIED CUSTOMER MEMORY in your system instructions (their name, recent call/chat topic, or past order if available), greet them warmly in 1-2 short natural Bengali sentences like a human who personally recognizes them. Base your tone on: "${fallbackWelcomeText}". Keep it concise and inviting—for example mention their name and briefly ask if they're calling about their last topic/product/order or something new.`
+            text: `The call JUST connected right now! Answer IMMEDIATELY like a real, warm Bangladeshi customer service agent picking up the phone. Say 1 very short natural sentence in Bengali (e.g. if you know their name from UNIFIED CUSTOMER MEMORY: "জি [নাম] ভাই/স্যার, ভালোকিছু থেকে বলছি—বলুন!"; or if unknown: "জি স্যার, ভালোকিছু থেকে বলছি—বলুন!"). Keep it super brief and human. Do NOT say robotic phrases like "আমি আপনাকে কীভাবে সহায়তা করতে পারি?" or "আমি আপনাকে কী সাহায্য করতে পারি?". Context reference: "${fallbackWelcomeText}".`
         });
     }
 
