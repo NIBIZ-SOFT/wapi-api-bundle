@@ -1539,12 +1539,76 @@ ${trackUrl || hotline ? `6. ORDER TRACKING & SUPPORT:
                 // Clean any parentheses around links, dangling closing parens, ensure list formatting and auto-correct product URLs/slugs
                 finalReplyText = cleanReplyUrlsAndFormatting(finalReplyText, activeMatchedProduct);
 
+                // Extract unique product slugs mentioned in the reply (for multi-product card delivery)
+                const replyProductSlugs = [...new Set(
+                    [...finalReplyText.matchAll(/\/products?\/([a-zA-Z0-9_-]+)/gi)].map(m => m[1])
+                )].filter(Boolean);
+
+                // If the AI lists multiple products (2+), NEVER attach only one product's thumbnail to the whole list.
+                // Instead: send the text summary first, then send each product ONE BY ONE with its own thumbnail, price & link!
+                if (ecommerce?.enabled && replyProductSlugs.length >= 2 && !(chatbot.voice_settings && chatbot.voice_settings.enabled)) {
+                    try {
+                        // 1. Send the text overview first (clean text, no misleading single image)
+                        if (isOmnichannel) {
+                            await sendOmnichannelMessageHelper({
+                                contactDoc,
+                                messageType: 'text',
+                                text: finalReplyText
+                            });
+                        } else {
+                            await unifiedWhatsAppService.sendMessage(userId, {
+                                recipientNumber: params.senderNumber,
+                                messageText: finalReplyText,
+                                messageType: 'text',
+                                whatsappPhoneNumberId
+                            });
+                        }
+
+                        // 2. Fetch up to 5 products and send each one individually with its own photo + price + link
+                        const curr = ecommerce.currency || '৳';
+                        const storeUrl = (ecommerce.store_url || '').replace(/\/$/, '');
+                        const targetSlugs = replyProductSlugs.slice(0, 5);
+                        const fetchedProducts = await Promise.all(
+                            targetSlugs.map(s => getEcommerceLiveProduct(ecommerce, s).catch(() => null))
+                        );
+
+                        for (const prod of fetchedProducts) {
+                            if (!prod) continue;
+                            const imgUrl = resolveProductImageUrl(prod, ecommerce);
+                            const price = prod.sale_price || prod.price;
+                            const link = storeUrl ? `${storeUrl}/products/${prod.slug}` : prod.slug;
+                            const cardCaption = `🛍️ *${prod.name}*\n💰 দাম: ${curr}${price}\n🔗 লিংক: ${link}`;
+
+                            if (isOmnichannel) {
+                                await sendOmnichannelMessageHelper({
+                                    contactDoc,
+                                    messageType: imgUrl ? 'image' : 'text',
+                                    text: cardCaption,
+                                    ...(imgUrl ? { fileUrl: imgUrl } : {})
+                                });
+                            } else {
+                                await unifiedWhatsAppService.sendMessage(userId, {
+                                    recipientNumber: params.senderNumber,
+                                    messageText: cardCaption,
+                                    messageType: imgUrl ? 'image' : 'text',
+                                    ...(imgUrl ? { mediaUrl: imgUrl } : {}),
+                                    whatsappPhoneNumberId
+                                });
+                            }
+                        }
+                        console.log(`[Chatbot] Sent ${fetchedProducts.filter(Boolean).length} individual product card messages.`);
+                        return;
+                    } catch (multiErr) {
+                        console.error('[Chatbot] Error sending multi-product cards, falling back to single message:', multiErr.message);
+                    }
+                }
+
                 let messageTypeToSend = 'text';
                 let messageFile = null;
                 let mediaUrlToSend = null;
 
-                // Resolve product image if available from the matched product
-                if (activeMatchedProduct) {
+                // Resolve product image ONLY when the reply is about a single product (<= 1 slug)
+                if (activeMatchedProduct && replyProductSlugs.length <= 1) {
                     const productImg = resolveProductImageUrl(activeMatchedProduct, ecommerce);
                     if (productImg) {
                         messageTypeToSend = 'image';
