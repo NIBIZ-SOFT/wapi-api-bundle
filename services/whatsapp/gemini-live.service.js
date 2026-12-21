@@ -2,13 +2,15 @@ import { GoogleGenAI } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import webrtcService from './webrtc.service.js';
-import { WhatsappCallLog } from '../../models/index.js';
+import unifiedWhatsAppService from './unified-whatsapp.service.js';
+import { WhatsappCallLog, WhatsappPhoneNumber } from '../../models/index.js';
 import {
     getEcommerceLiveContext,
     getEcommerceLiveProduct,
     formatProductContext,
     placeEcommerceOrder,
-    resolveProductVariation
+    resolveProductVariation,
+    resolveProductImageUrl
 } from '../../utils/automated-response.service.js';
 
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-4-live';
@@ -40,13 +42,13 @@ function buildEcommerceTools() {
             functionDeclarations: [
                 {
                     name: 'search_products',
-                    description: 'Search the live e-commerce store catalog for products matching a customer query (name, category, color, etc.).',
+                    description: 'Search the live e-commerce store catalog for products. IMPORTANT: Always pass SHORT core product keywords (e.g. "blazer", "hoodie", "jacket", "saree", "backpack") instead of long phrases with gender words like "casual blazer men" so you do not miss matching products.',
                     parameters: {
                         type: 'OBJECT',
                         properties: {
                             query: {
                                 type: 'STRING',
-                                description: 'Product search keyword or phrase from the customer.'
+                                description: 'Short core product keyword (1-2 words, e.g. "blazer", "hoodie", "bag").'
                             }
                         },
                         required: ['query']
@@ -64,6 +66,27 @@ function buildEcommerceTools() {
                             }
                         },
                         required: ['slug']
+                    }
+                },
+                {
+                    name: 'send_whatsapp_product_message',
+                    description: 'Send real-time WhatsApp message(s) with product photo, price, name, and link directly to the caller during the active voice call! Call this whenever the customer asks to see a product, wants photos/links, or asks if you have options they can check.',
+                    parameters: {
+                        type: 'OBJECT',
+                        properties: {
+                            slug: {
+                                type: 'STRING',
+                                description: 'Specific product slug to send (optional if query is provided).'
+                            },
+                            query: {
+                                type: 'STRING',
+                                description: 'Short product keyword to search and send matching products (up to 3) if slug is not known.'
+                            },
+                            note: {
+                                type: 'STRING',
+                                description: 'Short friendly Bengali note to include with the WhatsApp message (optional).'
+                            }
+                        }
                     }
                 },
                 {
@@ -157,7 +180,7 @@ class GeminiLiveService {
             const insideDhaka = agent.ecommerce.shipping_inside_dhaka || 80;
             const outsideDhaka = agent.ecommerce.shipping_outside_dhaka || 120;
             const hotline = agent.ecommerce.support_hotline || '';
-            systemInstructionText += `\n\nE-COMMERCE VOICE RULES:\n- Always use the search_products and get_product_details tools to check live prices, stock, and variations before quoting.\n- Delivery charges: Inside Dhaka ৳${insideDhaka}, Outside Dhaka ৳${outsideDhaka}.${hotline ? ` Support hotline: ${hotline}.` : ''}\n- NEVER call place_ecommerce_order until you have confirmed ALL of: exact product_id, variation/color/size (if available), quantity, customer full name, full 11-digit mobile number, and full delivery address.\n- After placing an order, clearly speak the order number to the customer.`;
+            systemInstructionText += `\n\nE-COMMERCE VOICE RULES:\n- Always use search_products with SHORT core keywords (e.g. "blazer", "hoodie", "jacket" — NOT "casual blazer men"). If a specific phrase returns nothing, try a shorter single-word search before saying out of stock!\n- Understand Bengali voice transcription variations naturally (e.g. if a caller says a similar-sounding word in Bengali for a clothing/product term, map it to the right English product keyword when searching).\n- LIVE WHATSAPP SYNC: When a customer asks if you have a product, wants to see photos/details/links, or wants options to browse, call send_whatsapp_product_message to send the product photo + price + link directly to their WhatsApp chat RIGHT NOW during the call! Then warmly tell them: "জি স্যার, আমাদের কাছে আছে! আমি আপনার হোয়াটসঅ্যাপে ছবি আর লিংক পাঠিয়ে দিয়েছি, কাইন্ডলি একটু চেক করে জানান কোনটা আপনার পছন্দ হয়েছে।"\n- Delivery charges: Inside Dhaka ৳${insideDhaka}, Outside Dhaka ৳${outsideDhaka}.${hotline ? ` Support hotline: ${hotline}.` : ''}\n- NEVER call place_ecommerce_order until you have confirmed ALL of: exact product_id, variation/color/size (if available), quantity, customer full name, full 11-digit mobile number, and full delivery address.\n- After placing an order, clearly speak the order number to the customer.`;
         }
 
         const entry = {
@@ -414,6 +437,8 @@ class GeminiLiveService {
                     } else {
                         result = { details: 'Product not found.' };
                     }
+                } else if (name === 'send_whatsapp_product_message') {
+                    result = await this._sendWhatsAppProductCards(entry, args || {});
                 } else if (name === 'place_ecommerce_order') {
                     const od = args || {};
                     let variationInfo = null;
@@ -470,6 +495,86 @@ class GeminiLiveService {
             } catch (err) {
                 console.error('[GeminiLive] Failed to send tool response:', err.message);
             }
+        }
+    }
+
+    async _sendWhatsAppProductCards(entry, { slug, query, note }) {
+        const { agent, callLog, waCallId } = entry;
+        try {
+            if (!callLog?.phone_number_id || !callLog?.contact_id) {
+                return { sent: false, error: 'Missing caller phone_number_id or contact_id for WhatsApp messaging.' };
+            }
+
+            const phoneDoc = await WhatsappPhoneNumber.findOne({
+                phone_number_id: callLog.phone_number_id,
+                deleted_at: null
+            }).populate('waba_id').lean();
+
+            if (!phoneDoc) {
+                return { sent: false, error: 'WhatsApp phone number configuration not found.' };
+            }
+
+            const productsToSend = [];
+            if (slug) {
+                const product = await getEcommerceLiveProduct(agent.ecommerce, slug);
+                if (product) productsToSend.push(product);
+            } else if (entry.lastMatchedProduct && !query) {
+                productsToSend.push(entry.lastMatchedProduct);
+            }
+
+            if (productsToSend.length === 0 && query) {
+                const liveRes = await getEcommerceLiveContext(agent.ecommerce, query, '');
+                if (liveRes?.matchedProduct) {
+                    productsToSend.push(liveRes.matchedProduct);
+                }
+                // Extract any additional product slugs from search context (up to 3 total)
+                const slugMatches = [...(liveRes?.context || '').matchAll(/\/products\/([a-zA-Z0-9_-]+)/g)]
+                    .map(m => m[1]);
+                for (const s of [...new Set(slugMatches)]) {
+                    if (productsToSend.length >= 3) break;
+                    if (productsToSend.some(p => p.slug === s)) continue;
+                    const p = await getEcommerceLiveProduct(agent.ecommerce, s);
+                    if (p) productsToSend.push(p);
+                }
+            }
+
+            if (productsToSend.length === 0) {
+                return { sent: false, error: 'No matching products found to send.' };
+            }
+
+            const curr = agent.ecommerce?.currency || '৳';
+            const storeUrl = (agent.ecommerce?.store_url || '').replace(/\/$/, '');
+            const sentSummary = [];
+
+            for (let i = 0; i < productsToSend.length; i++) {
+                const p = productsToSend[i];
+                const price = p.sale_price || p.price;
+                const link = storeUrl ? `${storeUrl}/products/${p.slug}` : p.slug;
+                const imageUrl = resolveProductImageUrl(p, agent.ecommerce);
+                const header = i === 0 && note ? `${note}\n\n` : '';
+                const caption = `${header}🛍️ *${p.name}*\n💰 দাম: ${curr}${price}\n🔗 লিংক: ${link}\n\nকাইন্ডলি দেখে জানান কোন কালার/সাইজটি নিতে চান!`;
+
+                await unifiedWhatsAppService.sendMessage(agent.user_id, {
+                    whatsappPhoneNumber: phoneDoc,
+                    contactId: callLog.contact_id,
+                    messageType: imageUrl ? 'image' : 'text',
+                    ...(imageUrl ? { mediaUrl: imageUrl } : {}),
+                    messageText: caption
+                });
+
+                sentSummary.push({ id: p.id, name: p.name, slug: p.slug, price });
+                entry.lastMatchedProduct = p;
+            }
+
+            console.log(`[GeminiLive][WhatsApp] Sent ${sentSummary.length} product message(s) to contact ${callLog.contact_id} during call ${waCallId}`);
+            return {
+                sent: true,
+                count: sentSummary.length,
+                products: sentSummary
+            };
+        } catch (err) {
+            console.error(`[GeminiLive][WhatsApp] Failed sending product message during call ${waCallId}:`, err.message);
+            return { sent: false, error: err.message };
         }
     }
 

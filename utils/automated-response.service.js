@@ -873,15 +873,43 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
         };
 
         // 2a & 2b. Fetch category products and keyword searches IN PARALLEL for low latency
-        let queriesToTry = [...intent.englishTerms, ...extractSearchQueries(incomingText)];
-        queriesToTry = [...new Set(queriesToTry.filter(q => q && q.length > 2))];
+        const STOP_MODIFIERS = new Set([
+            'men', 'mens', 'man', 'male', 'women', 'womens', 'woman', 'female',
+            'ladies', 'lady', 'gents', 'gent', 'boy', 'boys', 'girl', 'girls',
+            'for', 'the', 'and', 'with', 'best', 'new', 'good', 'nice', 'show',
+            'price', 'available', 'have', 'want', 'need', 'find', 'search', 'looking',
+            'winter', 'summer', 'item', 'items', 'product', 'products', 'collection'
+        ]);
+
+        const expandQueryTokens = (rawList) => {
+            const out = [];
+            for (const q of rawList) {
+                if (!q) continue;
+                const clean = String(q).trim();
+                if (clean.length > 2) out.push(clean);
+                const words = clean.toLowerCase().split(/[\s,]+/).filter(w => w.length >= 3);
+                if (words.length > 1) {
+                    const coreWords = words.filter(w => !STOP_MODIFIERS.has(w));
+                    if (coreWords.length > 0 && coreWords.join(' ') !== clean.toLowerCase()) {
+                        out.push(coreWords.join(' '));
+                    }
+                    // Prioritize specific nouns (longer / non-modifier words) so API substring search never misses
+                    for (const w of coreWords) {
+                        if (w.length >= 3) out.push(w);
+                    }
+                }
+            }
+            return [...new Set(out.filter(q => q && q.length > 2))];
+        };
+
+        let queriesToTry = expandQueryTokens([...intent.englishTerms, ...extractSearchQueries(incomingText)]);
 
         if (queriesToTry.length === 0 && recentHistoryText && !intent.isSearchQuery) {
             const customerLines = recentHistoryText.split('\n')
                 .filter(l => l.startsWith('Customer:'))
                 .map(l => l.replace('Customer:', '').trim());
             for (let i = customerLines.length - 1; i >= 0; i--) {
-                const qs = extractSearchQueries(customerLines[i]);
+                const qs = expandQueryTokens(extractSearchQueries(customerLines[i]));
                 if (qs.length > 0) {
                     queriesToTry = qs;
                     break;
@@ -897,7 +925,7 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
                     .catch(() => [])
             );
         }
-        for (const q of queriesToTry.slice(0, 4)) {
+        for (const q of queriesToTry.slice(0, 6)) {
             fetchPromises.push(
                 axios.get(`${base}${searchPath}?search=${encodeURIComponent(q)}`, { timeout: 4500 })
                     .then(res => res.data?.data || [])
