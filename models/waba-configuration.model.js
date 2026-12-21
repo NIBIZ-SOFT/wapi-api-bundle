@@ -68,6 +68,21 @@ const wabaConfigurationSchema = new mongoose.Schema({
     round_robin_assignment: {
         type: Boolean,
         default: false
+    },
+    delayed_ai_takeover: {
+        enabled: { type: Boolean, default: false },
+        delay_minutes: { type: Number, default: 3, min: 1, max: 1440 },
+        chatbot_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Chatbot', default: null },
+        fallback_message: {
+            type: String,
+            default: 'একটু অপেক্ষা করুন, আমাদের সম্মানিত কাস্টমার কেয়ার প্রতিনিধি এসে আপনার সাথে যোগাযোগ করছেন।'
+        },
+        trigger_mode: {
+            type: String,
+            enum: ['always', 'business_hours', 'after_hours'],
+            default: 'always'
+        },
+        skip_if_assigned: { type: Boolean, default: false }
     }
 }, {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },

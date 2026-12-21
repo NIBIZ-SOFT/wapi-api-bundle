@@ -1,11 +1,12 @@
-import { Contact, WabaConfiguration, WhatsappPhoneNumber, ChatAssignment } from '../models/index.js';
+import { Contact, WabaConfiguration, WhatsappPhoneNumber, ChatAssignment, Message, Chatbot } from '../models/index.js';
 import { isWithinWorkingHours, sendAutomatedReply } from './automated-response.service.js';
+import unifiedWhatsAppService from '../services/whatsapp/unified-whatsapp.service.js';
 import mongoose from 'mongoose';
 
 class AutomatedResponseWorker {
     constructor() {
         this.interval = null;
-        this.checkIntervalMs = 60000;
+        this.checkIntervalMs = 30000; // Check every 30s for crisp 2-5 min delayed AI takeover
         this.running = false;
     }
 
@@ -32,16 +33,137 @@ class AutomatedResponseWorker {
             const configs = await WabaConfiguration.find({
                 $or: [
                     { 'delayed_reply.id': { $ne: null } },
-                    { 'reengagement_message.id': { $ne: null } }
+                    { 'reengagement_message.id': { $ne: null } },
+                    { 'delayed_ai_takeover.enabled': true }
                 ]
             });
 
             for (const config of configs) {
+                await this.handleDelayedAiTakeover(config);
                 await this.handleDelayedReplies(config);
                 await this.handleReengagements(config);
             }
         } catch (error) {
             console.error('Error in AutomatedResponseWorker process:', error);
+        }
+    }
+
+    async handleDelayedAiTakeover(config) {
+        try {
+            const { waba_id, delayed_ai_takeover } = config;
+            if (!delayed_ai_takeover || !delayed_ai_takeover.enabled) return;
+
+            const delayMinutes = Math.max(1, Number(delayed_ai_takeover.delay_minutes) || 3);
+            const delayMs = delayMinutes * 60 * 1000;
+            const now = new Date();
+            const cutoff = new Date(now.getTime() - delayMs);
+
+            const phone = await WhatsappPhoneNumber.findOne({ waba_id, deleted_at: null }).lean();
+            if (!phone) return;
+
+            // Respect working-hours trigger mode
+            const mode = delayed_ai_takeover.trigger_mode || 'always';
+            if (mode !== 'always') {
+                const open = await isWithinWorkingHours(waba_id);
+                if (mode === 'business_hours' && !open) return;
+                if (mode === 'after_hours' && open) return;
+            }
+
+            // Pick configured chatbot, or fallback to user's active chatbot
+            let chatbotId = delayed_ai_takeover.chatbot_id;
+            if (!chatbotId) {
+                const activeBot = await Chatbot.findOne({ user_id: phone.user_id, status: 'active', deleted_at: null })
+                    .sort({ updated_at: -1 })
+                    .select('_id')
+                    .lean();
+                chatbotId = activeBot?._id || null;
+            }
+
+            const fallbackMsg = (delayed_ai_takeover.fallback_message || '').trim()
+                || 'একটু অপেক্ষা করুন, আমাদের সম্মানিত কাস্টমার কেয়ার প্রতিনিধি এসে আপনার সাথে যোগাযোগ করছেন।';
+
+            // Find contacts whose latest incoming message has gone unanswered for >= delayMinutes
+            // (and ignore very old messages > 23h so we stay within the WhatsApp 24h window)
+            const oldestWindow = new Date(now.getTime() - 23 * 60 * 60 * 1000);
+            const waitingContacts = await Contact.find({
+                user_id: phone.user_id,
+                deleted_at: null,
+                source: { $in: ['whatsapp', 'baileys'] },
+                last_incoming_message_at: { $gte: oldestWindow, $lte: cutoff },
+                $or: [
+                    { last_outgoing_message_at: null },
+                    { $expr: { $gt: ['$last_incoming_message_at', '$last_outgoing_message_at'] } }
+                ]
+            }).limit(25);
+
+            for (const contact of waitingContacts) {
+                const assignment = await ChatAssignment.findOne({
+                    sender_number: contact.phone_number,
+                    whatsapp_phone_number_id: phone._id
+                }).lean();
+
+                if (assignment?.is_solved) continue;
+                if (delayed_ai_takeover.skip_if_assigned && assignment?.agent_id) continue;
+
+                // Gather the customer's unanswered inbound message(s) since our last outgoing message
+                const sinceDate = contact.last_outgoing_message_at || new Date(now.getTime() - 60 * 60 * 1000);
+                const unansweredMsgs = await Message.find({
+                    contact_id: contact._id,
+                    direction: 'inbound',
+                    deleted_at: null,
+                    wa_timestamp: { $gt: sinceDate }
+                })
+                    .sort({ wa_timestamp: 1 })
+                    .limit(5)
+                    .lean();
+
+                const combinedIncomingText = unansweredMsgs
+                    .map(m => (typeof m.content === 'string' ? m.content.trim() : ''))
+                    .filter(Boolean)
+                    .join('\n')
+                    .trim();
+
+                if (!combinedIncomingText) continue;
+
+                console.log(`[DelayedAI] Taking over unanswered chat for ${contact.phone_number} (waiting >= ${delayMinutes}m, msgs=${unansweredMsgs.length})`);
+
+                // Mark last_outgoing_message_at immediately to prevent duplicate triggers on concurrent ticks
+                await Contact.updateOne({ _id: contact._id }, { last_outgoing_message_at: new Date() });
+
+                if (!chatbotId) {
+                    // No active chatbot configured — send polite human-wait fallback message
+                    await unifiedWhatsAppService.sendMessage(phone.user_id, {
+                        recipientNumber: contact.phone_number,
+                        messageText: fallbackMsg,
+                        messageType: 'text',
+                        whatsappPhoneNumberId: phone._id
+                    });
+                    continue;
+                }
+
+                try {
+                    await sendAutomatedReply({
+                        wabaId: waba_id,
+                        contactId: contact._id,
+                        replyType: 'chatbot',
+                        replyId: chatbotId,
+                        senderNumber: contact.phone_number,
+                        incomingText: combinedIncomingText,
+                        userId: phone.user_id,
+                        whatsappPhoneNumberId: phone._id
+                    });
+                } catch (aiErr) {
+                    console.error(`[DelayedAI] Chatbot reply failed for ${contact.phone_number}, sending fallback:`, aiErr.message);
+                    await unifiedWhatsAppService.sendMessage(phone.user_id, {
+                        recipientNumber: contact.phone_number,
+                        messageText: fallbackMsg,
+                        messageType: 'text',
+                        whatsappPhoneNumberId: phone._id
+                    }).catch(() => {});
+                }
+            }
+        } catch (error) {
+            console.error(`[DelayedAI] Error for WABA ${config.waba_id}:`, error);
         }
     }
 

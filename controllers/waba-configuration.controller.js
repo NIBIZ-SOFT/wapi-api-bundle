@@ -103,7 +103,7 @@ export const updateWabaConfiguration = async (req, res) => {
                     });
                 } else if (materialType === 'EcommerceCatalog') {
                     material = await EcommerceCatalog.findOne({ ...baseQuery, $or: [{ waba_id }, { waba_id: null }] });
-                } else if (materialType === 'chatbot') {
+                } else if (materialType === 'chatbot' || materialType === 'Chatbot') {
                     material = await Chatbot.findOne(baseQuery);
                 } else if (materialType === 'Sequence') {
                     material = await Sequence.findOne({ ...baseQuery, $or: [{ waba_id }, { waba_id: null }, { platform: { $ne: 'whatsapp' } }] });
@@ -140,6 +140,18 @@ export const updateWabaConfiguration = async (req, res) => {
 
         if (updateData.round_robin_assignment !== undefined) {
             config.round_robin_assignment = updateData.round_robin_assignment;
+        }
+
+        if (updateData.delayed_ai_takeover !== undefined && typeof updateData.delayed_ai_takeover === 'object') {
+            const existing = config.delayed_ai_takeover && typeof config.delayed_ai_takeover.toObject === 'function'
+                ? config.delayed_ai_takeover.toObject()
+                : (config.delayed_ai_takeover || {});
+            config.delayed_ai_takeover = {
+                ...existing,
+                ...updateData.delayed_ai_takeover,
+                chatbot_id: updateData.delayed_ai_takeover.chatbot_id || null,
+                delay_minutes: Math.max(1, Number(updateData.delayed_ai_takeover.delay_minutes ?? existing.delay_minutes ?? 3))
+            };
         }
 
         await config.save();
