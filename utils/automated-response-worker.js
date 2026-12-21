@@ -105,10 +105,38 @@ class AutomatedResponseWorker {
                 if (assignment?.is_solved) continue;
                 if (delayed_ai_takeover.skip_if_assigned && assignment?.agent_id) continue;
 
-                // Gather the customer's unanswered inbound message(s) since our last outgoing message
-                const sinceDate = contact.last_outgoing_message_at || new Date(now.getTime() - 60 * 60 * 1000);
+                // Strictly scope to THIS specific WhatsApp phone number so multi-WABA accounts
+                // NEVER reply to one business number's customer from a different business number!
+                const lastInboundOnThisPhone = await Message.findOne({
+                    contact_id: contact._id,
+                    whatsapp_phone_number_id: phone._id,
+                    direction: 'inbound',
+                    deleted_at: null,
+                    wa_timestamp: { $gte: oldestWindow, $lte: cutoff }
+                })
+                    .sort({ wa_timestamp: -1 })
+                    .lean();
+
+                if (!lastInboundOnThisPhone) continue;
+
+                const lastOutboundOnThisPhone = await Message.findOne({
+                    contact_id: contact._id,
+                    whatsapp_phone_number_id: phone._id,
+                    direction: 'outbound',
+                    deleted_at: null
+                })
+                    .sort({ wa_timestamp: -1 })
+                    .lean();
+
+                if (lastOutboundOnThisPhone && lastOutboundOnThisPhone.wa_timestamp >= lastInboundOnThisPhone.wa_timestamp) {
+                    continue;
+                }
+
+                // Gather the customer's unanswered inbound message(s) on THIS phone number
+                const sinceDate = lastOutboundOnThisPhone?.wa_timestamp || new Date(now.getTime() - 60 * 60 * 1000);
                 const unansweredMsgs = await Message.find({
                     contact_id: contact._id,
+                    whatsapp_phone_number_id: phone._id,
                     direction: 'inbound',
                     deleted_at: null,
                     wa_timestamp: { $gt: sinceDate }
