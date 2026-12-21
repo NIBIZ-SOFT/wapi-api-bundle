@@ -155,17 +155,22 @@ class AutomatedResponseWorker {
 
                 console.log(`[DelayedAI] Taking over unanswered chat for ${contact.phone_number} (waiting >= ${delayMinutes}m, msgs=${unansweredMsgs.length})`);
 
+                const triggerStart = new Date();
                 // Mark last_outgoing_message_at immediately to prevent duplicate triggers on concurrent ticks
-                await Contact.updateOne({ _id: contact._id }, { last_outgoing_message_at: new Date() });
+                await Contact.updateOne({ _id: contact._id }, { last_outgoing_message_at: triggerStart });
 
-                if (!chatbotId) {
-                    // No active chatbot configured — send polite human-wait fallback message
+                const sendFallback = async (reason) => {
+                    console.warn(`[DelayedAI] Sending fallback message to ${contact.phone_number} (reason: ${reason})`);
                     await unifiedWhatsAppService.sendMessage(phone.user_id, {
                         recipientNumber: contact.phone_number,
                         messageText: fallbackMsg,
                         messageType: 'text',
                         whatsappPhoneNumberId: phone._id
-                    });
+                    }).catch((e) => console.error('[DelayedAI] Fallback send error:', e.message));
+                };
+
+                if (!chatbotId) {
+                    await sendFallback('no_active_chatbot');
                     continue;
                 }
 
@@ -180,14 +185,22 @@ class AutomatedResponseWorker {
                         userId: phone.user_id,
                         whatsappPhoneNumberId: phone._id
                     });
+
+                    // Verify an outbound message was ACTUALLY sent (sendAutomatedReply swallows AI 503/rate-limit errors internally!)
+                    const sentOutbound = await Message.findOne({
+                        contact_id: contact._id,
+                        whatsapp_phone_number_id: phone._id,
+                        direction: 'outbound',
+                        deleted_at: null,
+                        wa_timestamp: { $gte: triggerStart }
+                    }).lean();
+
+                    if (!sentOutbound) {
+                        await sendFallback('ai_did_not_send_reply');
+                    }
                 } catch (aiErr) {
-                    console.error(`[DelayedAI] Chatbot reply failed for ${contact.phone_number}, sending fallback:`, aiErr.message);
-                    await unifiedWhatsAppService.sendMessage(phone.user_id, {
-                        recipientNumber: contact.phone_number,
-                        messageText: fallbackMsg,
-                        messageType: 'text',
-                        whatsappPhoneNumberId: phone._id
-                    }).catch(() => {});
+                    console.error(`[DelayedAI] Chatbot reply failed for ${contact.phone_number}:`, aiErr.message);
+                    await sendFallback('ai_error');
                 }
             }
         } catch (error) {
