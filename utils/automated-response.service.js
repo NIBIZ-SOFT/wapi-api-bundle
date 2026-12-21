@@ -938,21 +938,33 @@ export const getEcommerceLiveContext = async (ecommerceConfig, incomingText, rec
         resultsArrays.forEach(arr => addCandidates(arr));
 
         if (candidateProducts.length > 0) {
-            // Score candidates by gender, winter/category match, and keyword relevance
+            // Core non-modifier keywords (e.g. "blazer" in "casual blazer men") must dominate ranking
+            const coreMatchWords = [...new Set(
+                `${incomingText} ${intent.englishTerms.join(' ')}`
+                    .toLowerCase()
+                    .split(/[^a-z0-9]+/)
+                    .filter(w => w.length >= 3 && !STOP_MODIFIERS.has(w))
+            )];
+
+            // Score candidates by core noun match first, then category/winter/gender tie-breakers
             const scored = candidateProducts.map(p => {
                 const textBlob = `${p.name || ''} ${p.slug || ''} ${p.category?.name || ''}`.toLowerCase();
                 let score = scoreProductMatch(p.name, `${incomingText} ${intent.englishTerms.join(' ')}`);
 
+                for (const cw of coreMatchWords) {
+                    if (textBlob.includes(cw)) score += 25;
+                }
+
                 if (intent.wantWinter && /(winter|hoodie|jacket|sweater|shawl|cardigan)/i.test(textBlob)) {
-                    score += 8;
+                    score += 5;
                 }
                 if (intent.wantLadies) {
-                    if (/(ladies|women|woman|female|girl|sharee|saree)/i.test(textBlob)) score += 15;
-                    else if (/(men's|mens|gents|boy)/i.test(textBlob)) score -= 12;
+                    if (/(ladies|women|woman|female|girl|sharee|saree)/i.test(textBlob)) score += 6;
+                    else if (/(men's|mens|gents|boy)/i.test(textBlob)) score -= 6;
                 }
                 if (intent.wantMens) {
-                    if (/(men's|mens|gents|boy)/i.test(textBlob)) score += 15;
-                    else if (/(ladies|women|woman|girl|sharee)/i.test(textBlob)) score -= 12;
+                    if (/(men's|mens|gents|boy)/i.test(textBlob)) score += 6;
+                    else if (/(ladies|women|woman|girl|sharee)/i.test(textBlob)) score -= 6;
                 }
                 if (intent.matchedCategoryIds.includes(p.category_id)) {
                     score += 5;
