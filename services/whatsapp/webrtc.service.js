@@ -9,6 +9,11 @@ import callAutomationService from './call-automation.service.js';
 import whatsappCallingService from './whatsapp-calling.service.js';
 import axios from 'axios';
 
+let geminiLiveServiceRef = null;
+import('./gemini-live.service.js')
+    .then((m) => { geminiLiveServiceRef = m.default; })
+    .catch((err) => console.error('[WebRTC] Failed to load gemini-live.service.js:', err.message));
+
 const OUTPUT_SAMPLE_RATE = 24000;
 const OUTPUT_FRAME_SIZE = OUTPUT_SAMPLE_RATE / 100; // 240 samples = 10ms at 24kHz
 const INPUT_SAMPLE_RATE = 16000;
@@ -224,6 +229,13 @@ class WebRTCManager extends EventEmitter {
     }
 
     _processIncomingAudio(waCallId, samples, sampleRate, agent, callLog) {
+        // When Gemini 4 Live is active, stream 16kHz PCM directly over bidirectional WebSocket
+        // (native server VAD + STT + LLM + TTS in one ultra-low-latency session).
+        if (geminiLiveServiceRef?.hasActiveSession(waCallId)) {
+            geminiLiveServiceRef.sendAudioFrame(waCallId, samples);
+            return;
+        }
+
         let audioBuffer = this.incomingAudioBuffers.get(waCallId);
 
             if (!audioBuffer) {
@@ -463,6 +475,19 @@ class WebRTCManager extends EventEmitter {
         agentStreaming.set(waCallId, false);
     }
 
+    clearOutputQueue(waCallId) {
+        const outputQueue = outputQueues.get(waCallId);
+        if (outputQueue) {
+            outputQueue.length = 0;
+        }
+        const existingTail = agentEchoTailTimers.get(waCallId);
+        if (existingTail) {
+            clearTimeout(existingTail);
+            agentEchoTailTimers.delete(waCallId);
+        }
+        agentSpeaking.set(waCallId, false);
+    }
+
     enqueueAudioChunk(waCallId, pcmBuffer, inputSampleRate = OUTPUT_SAMPLE_RATE, options = {}) {
         const connection = this.connections.get(waCallId);
         if (!connection || !pcmBuffer || pcmBuffer.length < 2) return 0;
@@ -652,6 +677,12 @@ class WebRTCManager extends EventEmitter {
         const data = this.callData.get(waCallId);
         if (data?.heartbeat) clearInterval(data.heartbeat);
         this.callData.delete(waCallId);
+
+        try {
+            geminiLiveServiceRef?.closeSession(waCallId);
+        } catch (err) {
+            console.error('[WebRTC] Error closing Gemini Live session:', err.message);
+        }
         console.log(`[WebRTC] Cleaned up call ${waCallId}`);
     }
 

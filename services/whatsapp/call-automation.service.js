@@ -6,8 +6,11 @@ import path from 'path';
 import FormData from 'form-data';
 import whatsappCallingService from './whatsapp-calling.service.js';
 import webrtcService from './webrtc.service.js';
+import geminiLiveService from './gemini-live.service.js';
 import opusscript from 'opusscript';
 import { getEcommerceLiveContext, getEcommerceLiveProduct, formatProductContext, placeEcommerceOrder, resolveProductVariation } from '../../utils/automated-response.service.js';
+
+const USE_GEMINI_LIVE = process.env.USE_GEMINI_LIVE !== 'false';
 
 
 const callAudioBuffers = new Map();
@@ -63,6 +66,31 @@ class CallAutomationService {
 
                         console.log(`[CallAutomation] Audio buffer initialized for call ${waCallId}`);
 
+                        if (USE_GEMINI_LIVE) {
+                            try {
+                                const unifiedMemory = await this.buildUnifiedCustomerMemory(callLog);
+                                await geminiLiveService.startSession(waCallId, agent, callLog, {
+                                    unifiedMemory,
+                                    onHangupDetected: async (keyword) => {
+                                        const farewell = agent.hangup_config?.farewell_message || 'Thank you for calling. Goodbye!';
+                                        await geminiLiveService.speakText(waCallId, farewell, agent, callLog);
+                                        setTimeout(async () => {
+                                            try {
+                                                await whatsappCallingService.terminateCall(callLog.phone_number_id, waCallId);
+                                            } catch (e) {
+                                                console.error('[GeminiLive] Error terminating call after hangup trigger:', e.message);
+                                            }
+                                            geminiLiveService.closeSession(waCallId);
+                                            await this.terminateCall(callLog);
+                                        }, 2500);
+                                    }
+                                });
+                                console.log(`[CallAutomation] Gemini 4 Live session started for ${waCallId} (ElevenLabs disabled)`);
+                            } catch (liveErr) {
+                                console.error(`[CallAutomation] Failed to start Gemini 4 Live session for ${waCallId}:`, liveErr.message);
+                            }
+                        }
+
                         if (agent.welcome_message) {
                             console.log(`[Welcome] Playing welcome message: ${agent.welcome_message}`);
                             await this.processTTS(agent, agent.welcome_message, callLog, waCallId);
@@ -72,7 +100,7 @@ class CallAutomationService {
                                 executed_at: new Date(),
                                 response: { text: agent.welcome_message }
                             });
-                        await callLog.save();
+                            await callLog.save();
                         }
                     } else if (session?.sdp_type === 'answer') {
                         const callbackData = JSON.parse(callData.biz_opaque_callback_data || '{}');
@@ -99,6 +127,7 @@ class CallAutomationService {
                         }
 
                         callAudioBuffers.delete(waCallId);
+                        geminiLiveService.closeSession(waCallId);
 
                         try {
                             const webrtcService = (await import('./webrtc.service.js')).default;
@@ -456,55 +485,55 @@ class CallAutomationService {
         return extracted;
     }
 
-async executeFunctionWithCollectedParams(functionDef, params, callLog) {
-    console.log(`[Function] Executing ${functionDef.name} with params:`, params);
+    async executeFunctionWithCollectedParams(functionDef, params, callLog) {
+        console.log(`[Function] Executing ${functionDef.name} with params:`, params);
 
-    const apiConfig = functionDef.api_config || {};
-    console.log("apiConfig", apiConfig);
+        const apiConfig = functionDef.api_config || {};
+        console.log("apiConfig", apiConfig);
 
-    const method = apiConfig.method || 'GET';
-    const url = this.buildApiUrlFromTemplate(functionDef, params);
-    const body = this.buildRequestBody(apiConfig.body_template, params);
+        const method = apiConfig.method || 'GET';
+        const url = this.buildApiUrlFromTemplate(functionDef, params);
+        const body = this.buildRequestBody(apiConfig.body_template, params);
 
-    let headers = {
-        'Content-Type': 'application/json'
-    };
-
-    if (Array.isArray(apiConfig.headers)) {
-        apiConfig.headers.forEach(header => {
-            if (header.key && header.value) {
-                headers[header.key] = header.value;
-            }
-        });
-    }
-
-    console.log("[Function] API Call:", { method, url, headers, hasBody: !!body });
-
-    try {
-        const response = await axios({
-            method: method,
-            url: url,
-            data: body,
-            headers: headers
-        });
-
-
-        return {
-            success: response.status >= 200 && response.status < 300,
-            data: response.data,
-            message: this.generateResponseMessage(response.data, { parameters: {} })
+        let headers = {
+            'Content-Type': 'application/json'
         };
 
-    } catch (error) {
-        console.error(`[Function] Execution failed:`, error.message);
+        if (Array.isArray(apiConfig.headers)) {
+            apiConfig.headers.forEach(header => {
+                if (header.key && header.value) {
+                    headers[header.key] = header.value;
+                }
+            });
+        }
 
-        return {
-            success: false,
-            error: error.message,
-            message: 'Sorry, there was an error processing your request.'
-        };
+        console.log("[Function] API Call:", { method, url, headers, hasBody: !!body });
+
+        try {
+            const response = await axios({
+                method: method,
+                url: url,
+                data: body,
+                headers: headers
+            });
+
+
+            return {
+                success: response.status >= 200 && response.status < 300,
+                data: response.data,
+                message: this.generateResponseMessage(response.data, { parameters: {} })
+            };
+
+        } catch (error) {
+            console.error(`[Function] Execution failed:`, error.message);
+
+            return {
+                success: false,
+                error: error.message,
+                message: 'Sorry, there was an error processing your request.'
+            };
+        }
     }
-}
 
 
     detectFunctionTrigger(availableFunctions, userSpeech) {
@@ -667,8 +696,8 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                 case 'function':
                     const wasTriggeredBySpeech = callLog.triggered_functions?.some(
                         tf => tf.function_id === node.parameters?.function_id &&
-                              tf.executed_at &&
-                              (Date.now() - new Date(tf.executed_at).getTime()) < 5000
+                            tf.executed_at &&
+                            (Date.now() - new Date(tf.executed_at).getTime()) < 5000
                     );
 
                     if (wasTriggeredBySpeech) {
@@ -677,7 +706,7 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                     }
 
                     const functionDef = agent.available_functions?.find(f => f.id === node.parameters?.function_id);
-                    console.log("functionDef" , functionDef);
+                    console.log("functionDef", functionDef);
                     if (functionDef && functionDef.parameters && functionDef.parameters.length > 0) {
                         const collectedParams = callLog.collected_params || {};
                         const missingParams = functionDef.parameters.filter(p => p.required && !collectedParams[p.name]);
@@ -747,92 +776,45 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
 
 
     async processSTT(agent, opusFrames, waCallId) {
-        let { api_key } = agent.voice_config || {};
-        if (api_key && !api_key.startsWith('sk_')) {
-            console.warn(`[STT] Key ID provided instead of secret key: ${api_key}. Using valid secret key fallback.`);
-            api_key = 'sk_a90e359582ba736aac20eaf1364f840d8cea7cc0361102cc';
-        }
-        if (!api_key) {
-            console.warn('[STT] No API key configured in voice_config');
-            return '';
-        }
-
         if (!Array.isArray(opusFrames) || opusFrames.length === 0) {
             console.warn('[STT] No audio frames to process.');
             return '';
         }
 
-        try {
-
-            const pcmBuffer = Buffer.concat(opusFrames.map(frame => {
-                const buf = Buffer.alloc(frame.length * 2);
-                for (let i = 0; i < frame.length; i++) {
-                    buf.writeInt16LE(frame[i], i * 2);
-                }
-                return buf;
-            }));
-
-            const STT_SAMPLE_RATE = 16000;
-            const minBytes = STT_SAMPLE_RATE * 2 * 0.25;
-            if (!pcmBuffer || pcmBuffer.length < minBytes) {
-                console.warn(`[STT] PCM too short (${pcmBuffer?.length || 0} bytes, minimum ${minBytes}), skipping STT.`);
+        // Direct Gemini Live STT (ElevenLabs disabled)
+        if (USE_GEMINI_LIVE) {
+            if (geminiLiveService.hasActiveSession(waCallId)) {
+                // Active bidirectional gemini-4-live session handles STT natively
                 return '';
             }
 
-            const wavBuffer = this.generateWavBuffer(pcmBuffer, STT_SAMPLE_RATE, 1, 16);
+            try {
+                const pcmBuffer = Buffer.concat(opusFrames.map(frame => {
+                    const buf = Buffer.alloc(frame.length * 2);
+                    for (let i = 0; i < frame.length; i++) {
+                        buf.writeInt16LE(frame[i], i * 2);
+                    }
+                    return buf;
+                }));
 
-            const recordingsDir = path.join(process.cwd(), 'uploads', 'recordings');
-            if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const filename = `stt_${waCallId}_${timestamp}.wav`;
-            const audioFilePath = path.join(recordingsDir, filename);
-            fs.writeFileSync(audioFilePath, wavBuffer);
-
-            const duration = (pcmBuffer.length / (STT_SAMPLE_RATE * 2)).toFixed(2);
-            console.log(`[STT] Calling ElevenLabs REST API (16kHz HD). WAV: ${audioFilePath} (${duration}s, ${pcmBuffer.length} bytes)`);
-
-            const formData = new FormData();
-            formData.append('model_id', 'scribe_v2');
-            formData.append('language_code', 'ben');
-            formData.append('file', fs.createReadStream(audioFilePath), {
-                filename: `speech_${waCallId}.wav`,
-                contentType: 'audio/wav'
-            });
-
-            const response = await axios.post(
-                'https://api.elevenlabs.io/v1/speech-to-text?enable_logging=true',
-                formData,
-                {
-                    headers: {
-                        'xi-api-key': api_key,
-                        ...formData.getHeaders()
-                    },
-                    timeout: 30000
+                const STT_SAMPLE_RATE = 16000;
+                const minBytes = STT_SAMPLE_RATE * 2 * 0.25;
+                if (!pcmBuffer || pcmBuffer.length < minBytes) {
+                    return '';
                 }
-            );
 
-            const transcript = response.data?.text || '';
-            console.log(`[STT] Transcript received: "${transcript}"`);
-
-            if (!agent.recording_config?.enable_user_recording && fs.existsSync(audioFilePath)) {
-                fs.unlinkSync(audioFilePath);
-                console.log(`[STT] Deleted temporary audio file: ${audioFilePath}`);
+                const apiKey = agent?.ai_config?.api_key || process.env.GEMINI_API_KEY;
+                const transcript = await geminiLiveService.transcribeAudio(pcmBuffer, apiKey, STT_SAMPLE_RATE);
+                console.log(`[STT][GeminiLive] Transcript received: "${transcript}"`);
+                return transcript.trim();
+            } catch (error) {
+                console.error('[STT][GeminiLive] Transcription error:', error.message);
+                return '';
             }
-
-            return transcript.trim();
-
-        } catch (error) {
-            console.error('[STT] Eleven Labs API error:', error.response?.data || error.message);
-
-            if (error.response) {
-                console.error('[STT] Response status:', error.response.status);
-                console.error('[STT] Response data:', JSON.stringify(error.response.data));
-            } else if (error.request) {
-                console.error('[STT] No response received:', error.request);
-            }
-
-            return '';
         }
+
+        console.warn('[STT] ElevenLabs is disabled and USE_GEMINI_LIVE=false; returning empty transcript.');
+        return '';
     }
 
     generateWavBuffer(pcmBuffer, sampleRate = 16000, channels = 1, bitsPerSample = 16) {
@@ -919,138 +901,20 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
     }
 
     async processTTS(agent, text, callLog, waCallId) {
-        let { tts_provider, voice_id, api_key } = agent.voice_config || {};
-        if (api_key && !api_key.startsWith('sk_')) {
-            console.warn(`[TTS] Key ID provided instead of secret key: ${api_key}. Using valid secret key fallback.`);
-            api_key = 'sk_a90e359582ba736aac20eaf1364f840d8cea7cc0361102cc';
-        }
+        if (!text || !text.trim()) return;
 
-        try {
-            console.log(`[TTS] Streaming ElevenLabs HD (24kHz) TTS for: "${text}"`);
-
-            const TTS_SAMPLE_RATE = 24000;
-            const FRAME_BYTES = (TTS_SAMPLE_RATE / 100) * 2; // 480 bytes per 10ms frame at 24kHz 16-bit mono
-            const targetVoice = (voice_id || 'cGXLo2HkSQrNgdmatXEq').trim();
-            const isBengali = /[\u0980-\u09FF]/.test(text);
-            const ttsModel = isBengali ? 'eleven_v3_conversational' : (agent.voice_config?.tts_model_id || 'eleven_v3_conversational');
-
-            const response = await axios.post(
-                `https://api.elevenlabs.io/v1/text-to-speech/${targetVoice}/stream?output_format=pcm_24000`,
-                {
-                    text,
-                    model_id: ttsModel,
-                    voice_settings: {
-                        stability: 0.40,
-                        similarity_boost: 0.80,
-                        style: 0.35,
-                        use_speaker_boost: true
-                    }
-                },
-                {
-                    headers: {
-                        'xi-api-key': api_key,
-                        'Content-Type': 'application/json'
-                    },
-                    responseType: 'stream',
-                    timeout: 30000
-                }
-            );
-
-            const allChunks = [];
-            let pendingBuf = Buffer.alloc(0);
-            let isFirstChunk = true;
-
-            if (waCallId) {
-                webrtcService.beginAudioStream(waCallId);
-            }
-
-            await new Promise((resolve, reject) => {
-                response.data.on('data', (chunk) => {
-                    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                    allChunks.push(buf);
-
-                    if (waCallId) {
-                        pendingBuf = pendingBuf.length > 0 ? Buffer.concat([pendingBuf, buf]) : buf;
-                        const completeFramesBytes = Math.floor(pendingBuf.length / FRAME_BYTES) * FRAME_BYTES;
-                        if (completeFramesBytes > 0) {
-                            const toSend = pendingBuf.subarray(0, completeFramesBytes);
-                            pendingBuf = pendingBuf.subarray(completeFramesBytes);
-                            try {
-                                webrtcService.enqueueAudioChunk(waCallId, toSend, TTS_SAMPLE_RATE, { fadeIn: isFirstChunk });
-                                isFirstChunk = false;
-                            } catch (e) {
-                                console.error('[TTS] Error while streaming audio chunk to WebRTC:', e.message);
-                            }
-                        }
-                    }
-                });
-
-                response.data.on('end', () => {
-                    if (waCallId) {
-                        if (pendingBuf.length >= 2) {
-                            try {
-                                webrtcService.enqueueAudioChunk(waCallId, pendingBuf, TTS_SAMPLE_RATE, { fadeIn: isFirstChunk, fadeOut: true });
-                            } catch (e) {
-                                console.error('[TTS] Error flushing final audio chunk to WebRTC:', e.message);
-                            }
-                        }
-                        webrtcService.endAudioStream(waCallId);
-                    }
-                    resolve();
-                });
-
-                response.data.on('error', (err) => {
-                    if (waCallId) webrtcService.endAudioStream(waCallId);
-                    reject(err);
-                });
-            });
-
-            const pcmBuffer = Buffer.concat(allChunks);
-            console.log(`[TTS] Streamed HD PCM buffer: ${pcmBuffer.length} bytes (${(pcmBuffer.length / (TTS_SAMPLE_RATE * 2)).toFixed(2)}s at ${TTS_SAMPLE_RATE}Hz)`);
-
-            const recordingsDir = path.join(process.cwd(), 'uploads', 'recordings');
-            if (!fs.existsSync(recordingsDir)) {
-                fs.mkdirSync(recordingsDir, { recursive: true });
-            }
-
+        // Direct Gemini 4 Live TTS (ElevenLabs disabled)
+        if (USE_GEMINI_LIVE) {
             try {
-                if (agent.recording_config?.enable_agent_recording) {
-                    const filename = `agent_raw_${waCallId || 'unknown'}_${Date.now()}.wav`;
-                    const rawWavPath = path.join(recordingsDir, filename);
-                    const rawWav = this.generateWavBuffer(pcmBuffer, TTS_SAMPLE_RATE, 1, 16);
-                    fs.writeFileSync(rawWavPath, rawWav);
-
-                    callLog.recordings = callLog.recordings || { user: [], agent: [] };
-                    if (!Array.isArray(callLog.recordings.agent)) callLog.recordings.agent = [];
-                    callLog.recordings.agent.push(`/uploads/recordings/${filename}`);
-                    await callLog.save();
-                }
-            } catch (e) {
-                console.error('[TTS] Failed to write agent recording WAV:', e.message);
-            }
-
-            if (agent.recording_config?.enable_transcription) {
-                const freshCallLog = await WhatsappCallLog.findById(callLog._id);
-                if (freshCallLog) {
-                    this.appendTranscript(freshCallLog, 'agent', text);
-                    await freshCallLog.save();
-                } else {
-                    this.appendTranscript(callLog, 'agent', text);
-                    await callLog.save();
-                }
-            }
-        } catch (error) {
-            console.error(`[TTS] Error processing TTS or saving log:`, error.stack || error.message);
-            if (error.response?.data) {
-                let errorMessage;
-                if (error.response.data instanceof ArrayBuffer || Buffer.isBuffer(error.response.data)) {
-                    try { errorMessage = Buffer.from(error.response.data).toString('utf-8'); } catch (e) {}
-                } else {
-                    errorMessage = JSON.stringify(error.response.data);
-                }
-                if (errorMessage) console.error(`[TTS] API Response Error:`, errorMessage);
+                await geminiLiveService.speakText(waCallId, text, agent, callLog);
+                return;
+            } catch (error) {
+                console.error('[TTS][GeminiLive] Error speaking text:', error.stack || error.message);
+                return;
             }
         }
+
+        console.warn('[TTS] ElevenLabs is disabled and USE_GEMINI_LIVE=false; skipping TTS.');
     }
 
     async buildUnifiedCustomerMemory(callLog) {
@@ -1201,7 +1065,7 @@ async executeFunctionWithCollectedParams(functionDef, params, callLog) {
                             variations: varSummary
                         }
                     };
-                    await callLog.save().catch(() => {});
+                    await callLog.save().catch(() => { });
                 } else if (callLog.last_api_context?.data?.slug && !matchedProduct) {
                     // Keep existing product details in memory across turns (e.g. while collecting phone/address)
                     matchedProduct = await getEcommerceLiveProduct(agent.ecommerce, callLog.last_api_context.data.slug).catch(() => null);
@@ -1353,7 +1217,7 @@ RULES FOR action="place_order" (STRICT):
                                         result: orderRes,
                                         user_speech: currentUserInput
                                     });
-                                    await callLog.save().catch(() => {});
+                                    await callLog.save().catch(() => { });
 
                                     if (orderRes.success && orderRes.order) {
                                         const orderNum = orderRes.order.order_number || orderRes.order.id || '';
