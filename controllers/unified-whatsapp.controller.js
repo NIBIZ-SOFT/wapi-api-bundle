@@ -3807,14 +3807,67 @@ export const getEmbbededSignupConnection = async (req, res) => {
       }
     );
 
-    const accessToken = tokenRes.data.access_token;
+    const exchangedToken = tokenRes.data.access_token;
 
+    // Permanently resolve the BEST working token with real access to this WABA
+    // (Meta Embedded Signup occasionally returns a public_profile-only token when permissions aren't fully propagated).
+    const testWabaAccess = async (candidateToken) => {
+      if (!candidateToken) return null;
+      try {
+        const res = await axios.get(
+          `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.waba_id}/phone_numbers`,
+          {
+            params: { fields: 'id,display_phone_number,verified_name,code_verification_status,status,quality_rating,is_on_biz_app,platform_type' },
+            headers: { Authorization: `Bearer ${candidateToken}` },
+            timeout: 8000
+          }
+        );
+        return res.data?.data || [];
+      } catch (_) {
+        return null;
+      }
+    };
+
+    let accessToken = exchangedToken;
+    let wabaPhonesList = await testWabaAccess(exchangedToken);
+    let tokenSource = 'oauth_exchange';
+
+    if (!wabaPhonesList) {
+      console.warn(`[EmbeddedSignup] Exchanged OAuth token lacks access to WABA ${signupData.waba_id}. Trying fallback System User tokens...`);
+      const fallbackCandidates = [];
+      if (process.env.META_SYSTEM_USER_TOKEN) fallbackCandidates.push({ source: 'env_system_user_token', token: process.env.META_SYSTEM_USER_TOKEN });
+      if (metaSettings?.system_user_token) fallbackCandidates.push({ source: 'settings_system_user_token', token: metaSettings.system_user_token });
+
+      const existingWabaTokens = await WhatsappWaba.find({ access_token: { $exists: true, $ne: null }, is_active: true })
+        .select('access_token')
+        .lean();
+      const seenTokens = new Set([exchangedToken, ...fallbackCandidates.map(c => c.token)]);
+      for (const w of existingWabaTokens) {
+        if (w.access_token && !seenTokens.has(w.access_token)) {
+          seenTokens.add(w.access_token);
+          fallbackCandidates.push({ source: 'existing_waba_system_user', token: w.access_token });
+        }
+      }
+
+      for (const cand of fallbackCandidates) {
+        const list = await testWabaAccess(cand.token);
+        if (list) {
+          accessToken = cand.token;
+          wabaPhonesList = list;
+          tokenSource = cand.source;
+          console.log(`[EmbeddedSignup] Resolved working token via ${tokenSource} for WABA ${signupData.waba_id}`);
+          break;
+        }
+      }
+    }
+
+    let webhookSubscribed = false;
     try {
       await subscribeWabaToApp(signupData.waba_id, accessToken);
-      console.log('Successfully subscribed WABA to app webhooks:', signupData.waba_id);
+      webhookSubscribed = true;
+      console.log(`[EmbeddedSignup] Subscribed WABA ${signupData.waba_id} to app webhooks using ${tokenSource}`);
     } catch (subErr) {
-      console.warn('Warning: Failed to subscribe WABA with user token:', subErr.response?.data || subErr.message);
-      // Attempt subscribing with app credentials fallback
+      console.warn('Warning: Failed to subscribe WABA with resolved token:', subErr.response?.data || subErr.message);
       try {
         await axios.post(
           `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.waba_id}/subscribed_apps`,
@@ -3826,6 +3879,7 @@ export const getEmbbededSignupConnection = async (req, res) => {
             }
           }
         );
+        webhookSubscribed = true;
         console.log('Successfully subscribed WABA to app using App Token');
       } catch (appTokenErr) {
         console.warn('Warning: Subscribing with App Token also failed (continuing onboarding):', appTokenErr.response?.data || appTokenErr.message);
@@ -3833,40 +3887,29 @@ export const getEmbbededSignupConnection = async (req, res) => {
     }
 
     let phoneData = {};
-    try {
-      const phoneRes = await axios.get(
-        `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.phone_number_id}`,
-        {
-          params: {
-            fields: 'display_phone_number,verified_name,quality_rating,is_on_biz_app,platform_type'
-          },
-          headers: {
-            Authorization: `Bearer ${accessToken}`
-          }
-        }
-      );
-      if (phoneRes?.data) {
-        phoneData = phoneRes.data;
-      }
-    } catch (phoneErr) {
-      console.warn(`[EmbeddedSignup] Direct phone details fetch failed (${phoneErr.response?.data?.error?.message || phoneErr.message}), trying WABA phone numbers list...`);
+    if (Array.isArray(wabaPhonesList)) {
+      const matched = wabaPhonesList.find((p) => String(p.id) === String(signupData.phone_number_id));
+      if (matched) phoneData = matched;
+    }
+
+    if (!phoneData.display_phone_number) {
       try {
-        const wabaPhonesRes = await axios.get(
-          `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.waba_id}/phone_numbers`,
+        const phoneRes = await axios.get(
+          `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.phone_number_id}`,
           {
+            params: {
+              fields: 'display_phone_number,verified_name,code_verification_status,status,quality_rating,is_on_biz_app,platform_type'
+            },
             headers: {
               Authorization: `Bearer ${accessToken}`
             }
           }
         );
-        const matched = (wabaPhonesRes.data?.data || []).find(
-          (p) => String(p.id) === String(signupData.phone_number_id)
-        );
-        if (matched) {
-          phoneData = matched;
+        if (phoneRes?.data) {
+          phoneData = phoneRes.data;
         }
-      } catch (wabaErr) {
-        console.warn('[EmbeddedSignup] WABA phone numbers list fetch also failed:', wabaErr.response?.data || wabaErr.message);
+      } catch (phoneErr) {
+        console.warn(`[EmbeddedSignup] Direct phone details fetch failed (${phoneErr.response?.data?.error?.message || phoneErr.message})`);
       }
     }
 
@@ -3989,7 +4032,8 @@ export const getEmbbededSignupConnection = async (req, res) => {
       });
     }
 
-    if (!isCoexistence) {
+    let registered = phoneData.status === 'CONNECTED';
+    if (!isCoexistence && !registered) {
       try {
         await axios.post(
           `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.phone_number_id}/register`,
@@ -4004,9 +4048,12 @@ export const getEmbbededSignupConnection = async (req, res) => {
             }
           }
         );
-        console.log(`[EmbeddedSignup] Successfully registered phone ${signupData.phone_number_id} with Meta`);
+        registered = true;
+        console.log(`[EmbeddedSignup] Successfully registered phone ${signupData.phone_number_id} with Meta using ${tokenSource}`);
       } catch (regErr) {
-        if (!isAlreadyRegisteredError(regErr)) {
+        if (isAlreadyRegisteredError(regErr)) {
+          registered = true;
+        } else {
           console.warn('[EmbeddedSignup] Registration warning:', regErr.response?.data || regErr.message);
         }
       }
@@ -4026,7 +4073,9 @@ export const getEmbbededSignupConnection = async (req, res) => {
         is_on_biz_app: phoneData.is_on_biz_app || false,
         platform_type: phoneData.platform_type || 'CLOUD_API',
         is_coexistence: isCoexistence,
-        webhook_subscribed: true,
+        webhook_subscribed: webhookSubscribed,
+        registered,
+        token_source: tokenSource,
         is_new_waba: isNewWaba,
         is_new_phone: isNewPhone
       }
