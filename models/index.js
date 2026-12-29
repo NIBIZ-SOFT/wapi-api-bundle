@@ -78,6 +78,7 @@ import MessageBot from './message-bot.model.js';
 import WhatsappCallAgent from './whatsapp-call-agent.model.js';
 import WhatsappCallSetting from './whatsapp-call-settings.model.js';
 import WhatsappCallLog from './whatsapp-call-log.model.js';
+import SipConfig from './sip-config.model.js';
 import Tax from './tax.model.js';
 import GoogleAccount from './google-account.model.js';
 import GoogleCalendar from './google-calendar.model.js';
@@ -177,6 +178,7 @@ const db = {
   WhatsappCallAgent,
   WhatsappCallSetting,
   WhatsappCallLog,
+  SipConfig,
   AiPromptLog,
   Currency,
   Language,
@@ -238,6 +240,7 @@ export {
   WhatsappCallAgent,
   WhatsappCallSetting,
   WhatsappCallLog,
+  SipConfig,
   Form,
   Submission,
   AppointmentConfig,

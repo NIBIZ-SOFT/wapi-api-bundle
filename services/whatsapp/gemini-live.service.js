@@ -12,6 +12,7 @@ import {
     resolveProductVariation,
     resolveProductImageUrl
 } from '../../utils/automated-response.service.js';
+import sipLiveKitService from '../sip/sip-livekit.service.js';
 
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-4-live';
 const TRANSCRIBE_MODEL = process.env.GEMINI_TRANSCRIBE_MODEL || 'gemini-transcribe-live-1';
@@ -36,10 +37,38 @@ function resolveGeminiVoiceName(agent) {
     return configured;
 }
 
-function buildEcommerceTools() {
+function buildTransferTool(transferExtensions = []) {
+    const activeExts = (transferExtensions || []).filter(e => e && e.is_active !== false && e.target);
+    if (activeExts.length === 0) return null;
+    const listDesc = activeExts
+        .map(e => `"${e.name}" (${e.target_type === 'phone' ? 'mobile' : 'ext'}: ${e.target}${e.keywords?.length ? `, keywords: ${e.keywords.join('/')}` : ''})`)
+        .join('; ');
+    return {
+        name: 'transfer_call',
+        description: `Transfer/forward the active call to a human department, internal PBX extension, or external mobile number whenever the caller asks to speak with a human/customer care/another team. Available destinations: ${listDesc}`,
+        parameters: {
+            type: 'OBJECT',
+            properties: {
+                destination_name: {
+                    type: 'STRING',
+                    description: 'Exact name of the department/team/extension requested by the caller.'
+                },
+                target: {
+                    type: 'STRING',
+                    description: 'Optional extension number (e.g. "101") or mobile number (e.g. "017...").'
+                }
+            },
+            required: ['destination_name']
+        }
+    };
+}
+
+function buildEcommerceTools(transferExtensions = []) {
+    const transferDecl = buildTransferTool(transferExtensions);
     return [
         {
             functionDeclarations: [
+                ...(transferDecl ? [transferDecl] : []),
                 {
                     name: 'search_products',
                     description: 'Search the live e-commerce store catalog for products. IMPORTANT: Always pass SHORT core product keywords (e.g. "blazer", "hoodie", "jacket", "saree", "backpack") instead of long phrases with gender words like "casual blazer men" so you do not miss matching products.',
@@ -183,6 +212,13 @@ class GeminiLiveService {
             systemInstructionText += `\n\nE-COMMERCE VOICE RULES:\n- Always use search_products with SHORT core keywords (e.g. "blazer", "hoodie", "jacket" — NOT "casual blazer men"). If a specific phrase returns nothing, try a shorter single-word search before saying out of stock!\n- Understand Bengali voice transcription variations naturally (e.g. if a caller says a similar-sounding word in Bengali for a clothing/product term, map it to the right English product keyword when searching).\n- LIVE WHATSAPP SYNC: When a customer asks if you have a product, wants to see photos/details/links, or wants options to browse, call send_whatsapp_product_message to send the product photo + price + link directly to their WhatsApp chat RIGHT NOW during the call! Then warmly tell them: "জি স্যার, আমাদের কাছে আছে! আমি আপনার হোয়াটসঅ্যাপে ছবি আর লিংক পাঠিয়ে দিয়েছি, কাইন্ডলি একটু চেক করে জানান কোনটা আপনার পছন্দ হয়েছে।"\n- Delivery charges: Inside Dhaka ৳${insideDhaka}, Outside Dhaka ৳${outsideDhaka}.${hotline ? ` Support hotline: ${hotline}.` : ''}\n- NEVER call place_ecommerce_order until you have confirmed ALL of: exact product_id, variation/color/size (if available), quantity, customer full name, full 11-digit mobile number, and full delivery address.\n- After placing an order, clearly speak the order number to the customer.`;
         }
 
+        const transferExtensions = Array.isArray(options.transferExtensions) ? options.transferExtensions : [];
+        const activeTransferExts = transferExtensions.filter(e => e && e.is_active !== false && e.target);
+        if (activeTransferExts.length > 0) {
+            const deptSummary = activeTransferExts.map(e => `- ${e.name} → ${e.target_type === 'phone' ? 'Mobile' : 'Ext'} ${e.target}${e.description ? ` (${e.description})` : ''}`).join('\n');
+            systemInstructionText += `\n\nCALL TRANSFER / FORWARDING RULES:\nYou can transfer this call live using the transfer_call tool when the customer asks for a human representative or another department:\n${deptSummary}\nBefore transferring, politely say 1 short sentence like: "জি স্যার, আমি আপনাকে আমাদের প্রতিনিধির কাছে ট্রান্সফার করে দিচ্ছি—একটু লাইনে থাকুন।"`;
+        }
+
         const entry = {
             waCallId,
             agent,
@@ -196,10 +232,16 @@ class GeminiLiveService {
             currentInputTranscript: '',
             currentOutputTranscript: '',
             lastMatchedProduct: null,
+            transferExtensions: activeTransferExts,
+            sipContext: options.sipContext || null,
             onHangupDetected: options.onHangupDetected || null
         };
 
         this.sessions.set(waCallId, entry);
+
+        const tools = isEcommerceEnabled
+            ? buildEcommerceTools(activeTransferExts)
+            : (activeTransferExts.length > 0 ? [{ functionDeclarations: [buildTransferTool(activeTransferExts)] }] : null);
 
         const config = {
             responseModalities: ['audio'],
@@ -218,7 +260,7 @@ class GeminiLiveService {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            ...(isEcommerceEnabled ? { tools: buildEcommerceTools() } : {})
+            ...(tools ? { tools } : {})
         };
 
         console.log(`[GeminiLive] Connecting session for ${waCallId} using model=${LIVE_MODEL}, voice=${voiceName}, ecommerce=${isEcommerceEnabled}`);
@@ -439,6 +481,31 @@ class GeminiLiveService {
                     }
                 } else if (name === 'send_whatsapp_product_message') {
                     result = await this._sendWhatsAppProductCards(entry, args || {});
+                } else if (name === 'transfer_call') {
+                    const destName = String(args?.destination_name || '').toLowerCase();
+                    const matched = (entry.transferExtensions || []).find(
+                        e => e.name.toLowerCase() === destName || e.target === args?.target || (e.keywords || []).some(k => destName.includes(k.toLowerCase()))
+                    ) || (entry.transferExtensions || [])[0];
+                    if (!matched) {
+                        result = { transferred: false, error: 'No matching transfer extension configured.' };
+                    } else if (entry.sipContext?.roomName && entry.sipContext?.participantIdentity) {
+                        const tx = await sipLiveKitService.transferCall(
+                            entry.sipContext.roomName,
+                            entry.sipContext.participantIdentity,
+                            matched.target,
+                            matched.target_type,
+                            entry.sipContext.sipHost
+                        );
+                        if (entry.callLog?._id) {
+                            await WhatsappCallLog.updateOne(
+                                { _id: entry.callLog._id },
+                                { $set: { transferred_to: tx.transfer_uri } }
+                            ).catch(() => {});
+                        }
+                        result = { ...tx, department: matched.name, message: matched.transfer_message };
+                    } else {
+                        result = { transferred: false, pending: true, department: matched.name, target: matched.target, message: `Transfer target resolved: ${matched.name} (${matched.target}). Live SIP REFER requires an active SIP room.` };
+                    }
                 } else if (name === 'place_ecommerce_order') {
                     const od = args || {};
                     const qty = Number(od.quantity);

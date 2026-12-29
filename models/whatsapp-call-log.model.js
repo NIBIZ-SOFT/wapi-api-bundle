@@ -23,6 +23,15 @@ const whatsappCallLogSchema = new mongoose.Schema({
         type: String,
         unique: true
     },
+    channel: {
+        type: String,
+        enum: ['whatsapp', 'sip'],
+        default: 'whatsapp'
+    },
+    transferred_to: {
+        type: String,
+        default: null
+    },
     status: {
         type: String,
         enum: ['ringing', 'answered', 'completed', 'failed', 'missed'],

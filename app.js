@@ -158,6 +158,7 @@ import omnichannelConnectionRoutes from "./routes/omnichannel-connection.routes.
 import wabaConfigurationRoutes from "./routes/waba-configuration.routes.js";
 import messageBotRoutes from "./routes/message-bot.routes.js";
 import whatsappCallingRoutes from "./routes/whatsapp-calling.routes.js";
+import sipRoutes from "./routes/sip.routes.js";
 import currencyRoutes from "./routes/currency.routes.js";
 import languageRoutes from "./routes/language.routes.js";
 import pageRoutes from "./routes/pages.routes.js";
@@ -277,6 +278,7 @@ app.use("/api/email-templates", emailTemplateRoutes);
 app.use("/api/waba-configurations", wabaConfigurationRoutes);
 app.use("/api/message-bots", messageBotRoutes);
 app.use("/api/whatsapp/calling", whatsappCallingRoutes);
+app.use("/api/sip", sipRoutes);
 app.use("/api/currencies", currencyRoutes);
 app.use("/api/languages", languageRoutes);
 app.use("/api/pages", pageRoutes);

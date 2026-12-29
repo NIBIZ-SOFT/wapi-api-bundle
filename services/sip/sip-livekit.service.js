@@ -1,0 +1,231 @@
+import { SipClient, RoomServiceClient } from 'livekit-server-sdk';
+import { SIPTransport } from '@livekit/protocol';
+
+const getLiveKitConfig = () => {
+    const rawUrl = process.env.LIVEKIT_URL || process.env.VOXORA_RTC_URL || 'http://127.0.0.1:7880';
+    const httpUrl = rawUrl.replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:');
+    const apiKey = process.env.LIVEKIT_API_KEY || process.env.VOXORA_API_KEY || 'devkey';
+    const apiSecret = process.env.LIVEKIT_API_SECRET || process.env.VOXORA_API_SECRET || 'secret';
+    return { httpUrl, apiKey, apiSecret };
+};
+
+const mapTransport = (transport = 'TCP') => {
+    switch (String(transport).toUpperCase()) {
+        case 'UDP':
+            return SIPTransport.SIP_TRANSPORT_UDP;
+        case 'TLS':
+            return SIPTransport.SIP_TRANSPORT_TLS;
+        case 'TCP':
+        default:
+            return SIPTransport.SIP_TRANSPORT_TCP;
+    }
+};
+
+export function normalizeTransferUri(target, targetType, sipHost) {
+    const cleanTarget = String(target || '').trim();
+    if (!cleanTarget) throw new Error('Transfer target is empty');
+
+    if (cleanTarget.startsWith('sip:') || cleanTarget.startsWith('tel:')) {
+        return cleanTarget;
+    }
+
+    if (targetType === 'phone' || /^\+?\d{7,15}$/.test(cleanTarget.replace(/[\s-]/g, ''))) {
+        let digits = cleanTarget.replace(/[^\d+]/g, '');
+        if (/^01\d{9}$/.test(digits)) {
+            digits = `+88${digits}`;
+        } else if (/^8801\d{9}$/.test(digits)) {
+            digits = `+${digits}`;
+        } else if (!digits.startsWith('+')) {
+            digits = `+${digits}`;
+        }
+        return `tel:${digits}`;
+    }
+
+    // Internal PBX extension (e.g. 101, 102, 200)
+    const host = String(sipHost || '').trim();
+    if (!host) {
+        throw new Error('SIP host is required to transfer to an internal PBX extension');
+    }
+    return `sip:${cleanTarget}@${host}`;
+}
+
+class SipLiveKitService {
+    getClients() {
+        const { httpUrl, apiKey, apiSecret } = getLiveKitConfig();
+        return {
+            sipClient: new SipClient(httpUrl, apiKey, apiSecret),
+            roomClient: new RoomServiceClient(httpUrl, apiKey, apiSecret),
+            httpUrl
+        };
+    }
+
+    async getStatus() {
+        try {
+            const { sipClient, httpUrl } = this.getClients();
+            const [outbound, inbound, rules] = await Promise.all([
+                sipClient.listSipOutboundTrunk(),
+                sipClient.listSipInboundTrunk(),
+                sipClient.listSipDispatchRule()
+            ]);
+            return {
+                online: true,
+                url: httpUrl,
+                outbound_trunks: outbound.length,
+                inbound_trunks: inbound.length,
+                dispatch_rules: rules.length
+            };
+        } catch (err) {
+            return {
+                online: false,
+                error: err.message
+            };
+        }
+    }
+
+    async syncWorkspaceTrunk(sipConfig) {
+        if (!sipConfig.sip_host || !sipConfig.sip_username || !sipConfig.sip_password) {
+            throw new Error('sip_host, sip_username, and sip_password are required to sync with LiveKit SIP');
+        }
+
+        const { sipClient } = this.getClients();
+        const prefix = `wajobab-${sipConfig.workspace_id || sipConfig.user_id}`;
+        const address = sipConfig.sip_port && Number(sipConfig.sip_port) !== 5060
+            ? `${sipConfig.sip_host}:${sipConfig.sip_port}`
+            : sipConfig.sip_host;
+
+        const numbers = [...new Set(
+            [sipConfig.inbound_number, sipConfig.ai_extension, sipConfig.sip_username]
+                .map(n => String(n || '').trim())
+                .filter(Boolean)
+        )];
+
+        // 1. Outbound SIP Trunk
+        let outboundTrunkId = sipConfig.livekit_outbound_trunk_id;
+        const existingOutbound = await sipClient.listSipOutboundTrunk();
+        const matchedOut = existingOutbound.find(
+            t => t.sipTrunkId === outboundTrunkId || (t.name === `${prefix}-outbound`)
+        );
+        if (matchedOut) {
+            outboundTrunkId = matchedOut.sipTrunkId;
+            await sipClient.updateSipOutboundTrunkFields(outboundTrunkId, {
+                name: `${prefix}-outbound`,
+                address,
+                transport: mapTransport(sipConfig.transport),
+                numbers,
+                authUsername: sipConfig.sip_username,
+                authPassword: sipConfig.sip_password
+            }).catch(async () => {
+                await sipClient.deleteSipTrunk(outboundTrunkId).catch(() => {});
+                const created = await sipClient.createSipOutboundTrunk(
+                    `${prefix}-outbound`,
+                    address,
+                    numbers,
+                    {
+                        transport: mapTransport(sipConfig.transport),
+                        authUsername: sipConfig.sip_username,
+                        authPassword: sipConfig.sip_password
+                    }
+                );
+                outboundTrunkId = created.sipTrunkId;
+            });
+        } else {
+            const created = await sipClient.createSipOutboundTrunk(
+                `${prefix}-outbound`,
+                address,
+                numbers,
+                {
+                    transport: mapTransport(sipConfig.transport),
+                    authUsername: sipConfig.sip_username,
+                    authPassword: sipConfig.sip_password
+                }
+            );
+            outboundTrunkId = created.sipTrunkId;
+        }
+
+        // 2. Inbound SIP Trunk
+        let inboundTrunkId = sipConfig.livekit_inbound_trunk_id;
+        const existingInbound = await sipClient.listSipInboundTrunk();
+        const matchedIn = existingInbound.find(
+            t => t.sipTrunkId === inboundTrunkId || (t.name === `${prefix}-inbound`)
+        );
+        if (matchedIn) {
+            inboundTrunkId = matchedIn.sipTrunkId;
+            await sipClient.updateSipInboundTrunkFields(inboundTrunkId, {
+                name: `${prefix}-inbound`,
+                numbers
+            }).catch(async () => {
+                await sipClient.deleteSipTrunk(inboundTrunkId).catch(() => {});
+                const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, {});
+                inboundTrunkId = created.sipTrunkId;
+            });
+        } else {
+            const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, {});
+            inboundTrunkId = created.sipTrunkId;
+        }
+
+        // 3. Inbound Dispatch Rule -> route to workspace room prefix
+        let dispatchRuleId = sipConfig.livekit_dispatch_rule_id;
+        const existingRules = await sipClient.listSipDispatchRule();
+        const matchedRule = existingRules.find(
+            r => r.sipDispatchRuleId === dispatchRuleId || r.name === `${prefix}-dispatch`
+        );
+        if (!matchedRule) {
+            const createdRule = await sipClient.createSipDispatchRule(
+                {
+                    type: 'individual',
+                    roomPrefix: `sip-${sipConfig.workspace_id || sipConfig.user_id}-`
+                },
+                {
+                    name: `${prefix}-dispatch`,
+                    trunkIds: [inboundTrunkId],
+                    metadata: JSON.stringify({
+                        user_id: String(sipConfig.user_id),
+                        workspace_id: sipConfig.workspace_id ? String(sipConfig.workspace_id) : null,
+                        call_agent_id: sipConfig.call_agent_id ? String(sipConfig.call_agent_id) : null,
+                        ai_extension: sipConfig.ai_extension || '1000'
+                    })
+                }
+            );
+            dispatchRuleId = createdRule.sipDispatchRuleId;
+        } else {
+            dispatchRuleId = matchedRule.sipDispatchRuleId;
+        }
+
+        return {
+            livekit_outbound_trunk_id: outboundTrunkId,
+            livekit_inbound_trunk_id: inboundTrunkId,
+            livekit_dispatch_rule_id: dispatchRuleId
+        };
+    }
+
+    async transferCall(roomName, participantIdentity, target, targetType, sipHost) {
+        const { sipClient } = this.getClients();
+        const transferUri = normalizeTransferUri(target, targetType, sipHost);
+        console.log(`[SIP] Transferring participant ${participantIdentity} in room ${roomName} -> ${transferUri}`);
+        await sipClient.transferSipParticipant(roomName, participantIdentity, transferUri, {
+            playDialtone: true
+        });
+        return { transferred: true, transfer_uri: transferUri };
+    }
+
+    async makeOutboundCall(sipConfig, toNumber, roomName, participantName = 'Customer') {
+        if (!sipConfig.livekit_outbound_trunk_id) {
+            throw new Error('SIP trunk is not synced to LiveKit yet. Please click "Sync SIP Trunk" first.');
+        }
+        const { sipClient } = this.getClients();
+        const cleanTo = String(toNumber || '').trim();
+        const participant = await sipClient.createSipParticipant(
+            sipConfig.livekit_outbound_trunk_id,
+            cleanTo,
+            roomName,
+            {
+                participantIdentity: `sip-${cleanTo.replace(/[^\d+]/g, '')}`,
+                participantName,
+                playRingtone: true
+            }
+        );
+        return participant;
+    }
+}
+
+export default new SipLiveKitService();
