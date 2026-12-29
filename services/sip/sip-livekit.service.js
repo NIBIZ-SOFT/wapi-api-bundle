@@ -94,7 +94,7 @@ class SipLiveKitService {
             : sipConfig.sip_host;
 
         const numbers = [...new Set(
-            [sipConfig.inbound_number, sipConfig.ai_extension, sipConfig.sip_username]
+            [sipConfig.sip_username, sipConfig.ai_extension, sipConfig.inbound_number]
                 .map(n => String(n || '').trim())
                 .filter(Boolean)
         )];
@@ -219,11 +219,13 @@ class SipLiveKitService {
         if (/^8801\d{9}$/.test(digitsOnly) && !cleanTo.startsWith('01')) {
             cleanTo = digitsOnly.slice(2);
         }
+        const fromNumber = String(sipConfig.sip_username || sipConfig.ai_extension || '').trim();
         const participant = await sipClient.createSipParticipant(
             sipConfig.livekit_outbound_trunk_id,
             cleanTo,
             roomName,
             {
+                ...(fromNumber ? { fromNumber } : {}),
                 participantIdentity: `sip-${cleanTo.replace(/[^\d+]/g, '')}`,
                 participantName,
                 playRingtone: true
