@@ -258,6 +258,180 @@ export const transferActiveSipCall = async (req, res) => {
     }
 };
 
+export const getActiveSipExtension = async (req, res) => {
+    try {
+        const userId = req.user.owner_id;
+        const workspaceId = resolveWorkspaceId(req);
+
+        // 1. Prefer workspace SipConfig
+        const sipCfg = await SipConfig.findOne({ user_id: userId, workspace_id: workspaceId, enabled: true })
+            .select('name sip_host ai_extension inbound_number sip_username sync_status call_agent_id livekit_outbound_trunk_id')
+            .lean();
+
+        if (sipCfg) {
+            return res.json({
+                success: true,
+                data: {
+                    enabled: true,
+                    extension: sipCfg.ai_extension || sipCfg.sip_username || '100',
+                    sip_host: sipCfg.sip_host || '',
+                    inbound_number: sipCfg.inbound_number || '',
+                    source: 'sip_config',
+                    synced: Boolean(sipCfg.livekit_outbound_trunk_id)
+                }
+            });
+        }
+
+        // 2. Fallback to any active CallAgent owned by this user with sip_config.enabled=true (Step 5 config!)
+        const agent = await WhatsappCallAgent.findOne({
+            user_id: userId,
+            deleted_at: null,
+            'sip_config.enabled': true
+        })
+            .select('name sip_config.sip_host sip_config.ai_extension sip_config.sip_username sip_config.inbound_number')
+            .sort({ updated_at: -1 })
+            .lean();
+
+        if (agent?.sip_config) {
+            return res.json({
+                success: true,
+                data: {
+                    enabled: true,
+                    extension: agent.sip_config.ai_extension || agent.sip_config.sip_username || '100',
+                    sip_host: agent.sip_config.sip_host || '',
+                    inbound_number: agent.sip_config.inbound_number || '',
+                    agent_id: agent._id,
+                    agent_name: agent.name,
+                    source: 'call_agent',
+                    synced: false
+                }
+            });
+        }
+
+        return res.json({
+            success: true,
+            data: { enabled: false, extension: null, source: null, synced: false }
+        });
+    } catch (error) {
+        console.error('[SIP] getActiveSipExtension error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+export const startWebSipCall = async (req, res) => {
+    try {
+        const userId = req.user.owner_id;
+        const workspaceId = resolveWorkspaceId(req);
+        const { to_number, contact_name, contact_id } = req.body || {};
+
+        if (!to_number || !String(to_number).trim()) {
+            return res.status(400).json({ success: false, message: 'Customer phone number is required.' });
+        }
+
+        // Resolve SIP configuration dynamically: workspace SipConfig first, then active CallAgent Step 5 sip_config
+        let sipConfigDoc = await SipConfig.findOne({ user_id: userId, workspace_id: workspaceId, enabled: true });
+        let agentDoc = null;
+
+        if (!sipConfigDoc) {
+            agentDoc = await WhatsappCallAgent.findOne({
+                user_id: userId,
+                deleted_at: null,
+                'sip_config.enabled': true
+            }).sort({ updated_at: -1 });
+
+            if (!agentDoc?.sip_config) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'No SIP/PBX trunk is enabled for this workspace. Please configure SIP in AI Call Agent → Step 5: Connectivity.'
+                });
+            }
+
+            if (!agentDoc.sip_config.sip_host || !agentDoc.sip_config.sip_username || !agentDoc.sip_config.sip_password) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Please complete your SIP Host, Username, and Password in AI Call Agent → Step 5: Connectivity.'
+                });
+            }
+
+            // Auto-create / reuse SipConfig backed by this agent's Step 5 config
+            sipConfigDoc = await SipConfig.findOne({ user_id: userId, workspace_id: workspaceId });
+            if (!sipConfigDoc) {
+                sipConfigDoc = new SipConfig({ user_id: userId, workspace_id: workspaceId });
+            }
+            sipConfigDoc.enabled = true;
+            sipConfigDoc.sip_host = agentDoc.sip_config.sip_host;
+            sipConfigDoc.sip_port = agentDoc.sip_config.sip_port || 5060;
+            sipConfigDoc.transport = agentDoc.sip_config.transport || 'TCP';
+            sipConfigDoc.sip_username = agentDoc.sip_config.sip_username;
+            sipConfigDoc.sip_password = agentDoc.sip_config.sip_password;
+            sipConfigDoc.inbound_number = agentDoc.sip_config.inbound_number || '';
+            sipConfigDoc.ai_extension = agentDoc.sip_config.ai_extension || agentDoc.sip_config.sip_username || '100';
+            sipConfigDoc.call_agent_id = agentDoc._id;
+            sipConfigDoc.transfer_extensions = agentDoc.sip_config.transfer_extensions || [];
+            await sipConfigDoc.save();
+        }
+
+        // Auto-sync trunk to LiveKit if not synced yet
+        if (!sipConfigDoc.livekit_outbound_trunk_id) {
+            const syncIds = await sipLiveKitService.syncWorkspaceTrunk(sipConfigDoc);
+            sipConfigDoc.livekit_outbound_trunk_id = syncIds.livekit_outbound_trunk_id;
+            sipConfigDoc.livekit_inbound_trunk_id = syncIds.livekit_inbound_trunk_id;
+            sipConfigDoc.livekit_dispatch_rule_id = syncIds.livekit_dispatch_rule_id;
+            sipConfigDoc.sync_status = 'synced';
+            sipConfigDoc.last_synced_at = new Date();
+            await sipConfigDoc.save();
+        }
+
+        const cleanTo = String(to_number).trim();
+        const fromExt = sipConfigDoc.ai_extension || sipConfigDoc.sip_username || '100';
+        const roomName = `web-sip-${workspaceId || userId}-${Date.now()}`;
+
+        const [webCreds, participant] = await Promise.all([
+            sipLiveKitService.createWebParticipantToken(roomName, `agent-${req.user._id || userId}`, req.user.name || 'Agent'),
+            sipLiveKitService.makeOutboundCall(sipConfigDoc, cleanTo, roomName, contact_name || cleanTo)
+        ]);
+
+        // Log the SIP web call in unified call history
+        let resolvedContactId = contact_id || null;
+        if (!resolvedContactId) {
+            const digits = cleanTo.replace(/[^\d]/g, '').slice(-10);
+            if (digits) {
+                const c = await Contact.findOne({ user_id: userId, phone_number: { $regex: digits } }).select('_id').lean();
+                resolvedContactId = c?._id || null;
+            }
+        }
+        if (resolvedContactId) {
+            await WhatsappCallLog.create({
+                user_id: userId,
+                contact_id: resolvedContactId,
+                phone_number_id: fromExt,
+                agent_id: sipConfigDoc.call_agent_id || agentDoc?._id || null,
+                wa_call_id: roomName,
+                channel: 'sip',
+                status: 'answered',
+                metadata: { to_number: cleanTo, from_extension: fromExt, initiated_from: 'wa_chat_web' }
+            }).catch(() => {});
+        }
+
+        return res.json({
+            success: true,
+            message: `SIP Web Call started from Ext ${fromExt} to ${cleanTo}`,
+            data: {
+                room_name: roomName,
+                from_extension: fromExt,
+                to_number: cleanTo,
+                sip_host: sipConfigDoc.sip_host,
+                token: webCreds.token,
+                livekit_url: webCreds.wsUrl,
+                participant_identity: participant?.participantIdentity || null
+            }
+        });
+    } catch (error) {
+        console.error('[SIP] startWebSipCall error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export const getSipStatus = async (req, res) => {
     const status = await sipLiveKitService.getStatus();
     return res.json({ success: true, data: status });
@@ -269,5 +443,7 @@ export default {
     syncSipTrunk,
     initiateSipOutboundCall,
     transferActiveSipCall,
+    getActiveSipExtension,
+    startWebSipCall,
     getSipStatus
 };

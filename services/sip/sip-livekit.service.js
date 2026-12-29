@@ -1,4 +1,4 @@
-import { SipClient, RoomServiceClient } from 'livekit-server-sdk';
+import { SipClient, RoomServiceClient, AccessToken } from 'livekit-server-sdk';
 import { SIPTransport } from '@livekit/protocol';
 
 const getLiveKitConfig = () => {
@@ -225,6 +225,24 @@ class SipLiveKitService {
             }
         );
         return participant;
+    }
+
+    async createWebParticipantToken(roomName, identity, name = 'Agent') {
+        const { apiKey, apiSecret, httpUrl } = getLiveKitConfig();
+        const at = new AccessToken(apiKey, apiSecret, {
+            identity,
+            name,
+            ttl: '2h'
+        });
+        at.addGrant({
+            roomJoin: true,
+            room: roomName,
+            canPublish: true,
+            canSubscribe: true
+        });
+        const token = await at.toJwt();
+        const wsUrl = httpUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+        return { token, wsUrl };
     }
 }
 
