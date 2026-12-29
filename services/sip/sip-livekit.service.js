@@ -213,7 +213,12 @@ class SipLiveKitService {
             throw new Error('SIP trunk is not synced to LiveKit yet. Please click "Sync SIP Trunk" first.');
         }
         const { sipClient } = this.getClients();
-        const cleanTo = String(toNumber || '').trim();
+        let cleanTo = String(toNumber || '').trim();
+        // Normalize BD numbers (8801XXXXXXXXX / +8801XXXXXXXXX) -> local 01XXXXXXXXX for IP-PBX trunks
+        const digitsOnly = cleanTo.replace(/[^\d]/g, '');
+        if (/^8801\d{9}$/.test(digitsOnly) && !cleanTo.startsWith('01')) {
+            cleanTo = digitsOnly.slice(2);
+        }
         const participant = await sipClient.createSipParticipant(
             sipConfig.livekit_outbound_trunk_id,
             cleanTo,
@@ -225,6 +230,13 @@ class SipLiveKitService {
             }
         );
         return participant;
+    }
+
+    async endCall(roomName) {
+        if (!roomName) return { ended: false };
+        const { roomClient } = this.getClients();
+        await roomClient.deleteRoom(roomName);
+        return { ended: true, room_name: roomName };
     }
 
     async createWebParticipantToken(roomName, identity, name = 'Agent') {

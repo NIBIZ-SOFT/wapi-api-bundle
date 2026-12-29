@@ -432,6 +432,24 @@ export const startWebSipCall = async (req, res) => {
     }
 };
 
+export const hangupSipCall = async (req, res) => {
+    try {
+        const { room_name } = req.body || {};
+        if (!room_name) {
+            return res.status(400).json({ success: false, message: 'room_name is required' });
+        }
+        const result = await sipLiveKitService.endCall(room_name);
+        await WhatsappCallLog.updateOne(
+            { wa_call_id: room_name },
+            { $set: { status: 'completed', end_time: new Date() } }
+        ).catch(() => {});
+        return res.json({ success: true, message: 'Call ended', data: result });
+    } catch (error) {
+        console.error('[SIP] hangupSipCall error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export const getSipStatus = async (req, res) => {
     const status = await sipLiveKitService.getStatus();
     return res.json({ success: true, data: status });
@@ -445,5 +463,6 @@ export default {
     transferActiveSipCall,
     getActiveSipExtension,
     startWebSipCall,
+    hangupSipCall,
     getSipStatus
 };

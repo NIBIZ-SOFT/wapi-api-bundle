@@ -12,6 +12,7 @@ router.use(requireSubscription);
 router.get('/status', checkPermission('view.whatsapp_calling'), sipConfigController.getSipStatus);
 router.get('/active-extension', checkPermission('view.whatsapp_calling'), sipConfigController.getActiveSipExtension);
 router.post('/web-call', checkPermission('create.whatsapp_calling'), sipConfigController.startWebSipCall);
+router.post('/hangup', checkPermission('update.whatsapp_calling'), sipConfigController.hangupSipCall);
 router.get('/config', checkPermission('view.whatsapp_calling'), sipConfigController.getSipConfig);
 router.put('/config', checkPermission('update.whatsapp_calling'), sipConfigController.updateSipConfig);
 router.post('/sync', checkPermission('update.whatsapp_calling'), sipConfigController.syncSipTrunk);
