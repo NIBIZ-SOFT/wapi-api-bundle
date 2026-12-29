@@ -90,6 +90,26 @@ const whatsappCallAgentSchema = new mongoose.Schema({
         trigger_keywords: [{ type: String }],
         farewell_message: { type: String, default: 'Thank you for calling. Goodbye!' }
     },
+    sip_config: {
+        enabled: { type: Boolean, default: false },
+        sip_host: { type: String, trim: true, default: '' },
+        sip_port: { type: Number, default: 5060 },
+        transport: { type: String, enum: ['TCP', 'UDP', 'TLS'], default: 'TCP' },
+        sip_username: { type: String, trim: true, default: '' },
+        sip_password: { type: String, default: '' },
+        inbound_number: { type: String, trim: true, default: '' },
+        ai_extension: { type: String, trim: true, default: '100' },
+        transfer_extensions: [
+            {
+                name: { type: String, trim: true, default: '' },
+                target_type: { type: String, enum: ['extension', 'phone'], default: 'extension' },
+                target: { type: String, trim: true, default: '' },
+                keywords: [{ type: String, trim: true }],
+                transfer_message: { type: String, default: 'জি স্যার, আমি আপনাকে আমাদের প্রতিনিধির কাছে ট্রান্সফার করছি—একটু লাইনে থাকুন।' },
+                is_active: { type: Boolean, default: true }
+            }
+        ]
+    },
     ecommerce: {
         enabled: { type: Boolean, default: false },
         store_url: { type: String, trim: true, default: '' },
