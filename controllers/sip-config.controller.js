@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { SipConfig, WhatsappCallAgent, WhatsappCallLog, Contact } from '../models/index.js';
 import sipLiveKitService from '../services/sip/sip-livekit.service.js';
 
@@ -187,18 +189,19 @@ export const initiateSipOutboundCall = async (req, res) => {
         );
 
         let contact = await Contact.findOne({ user_id: userId, phone_number: { $regex: cleanTo.replace(/[^\d]/g, '').slice(-10) } });
-        if (contact) {
-            await WhatsappCallLog.create({
-                user_id: userId,
-                contact_id: contact._id,
-                phone_number_id: config.inbound_number || config.sip_username || 'sip',
-                agent_id: config.call_agent_id || null,
-                wa_call_id: roomName,
-                channel: 'sip',
-                status: 'ringing',
-                metadata: { to_number: cleanTo, sip_participant_id: participant?.participantIdentity }
-            }).catch(() => {});
-        }
+        await WhatsappCallLog.create({
+            user_id: userId,
+            contact_id: contact?._id || null,
+            phone_number_id: config.inbound_number || config.sip_username || 'sip',
+            agent_id: config.call_agent_id || null,
+            wa_call_id: roomName,
+            channel: 'sip',
+            call_type: 'outbound',
+            initiated_by: req.user._id || userId,
+            status: 'ringing',
+            start_time: new Date(),
+            metadata: { to_number: cleanTo, contact_name: contact_name || cleanTo, sip_participant_id: participant?.participantIdentity }
+        }).catch((err) => console.warn('[SIP] Failed to create outbound call log:', err.message));
 
         return res.json({
             success: true,
@@ -391,7 +394,7 @@ export const startWebSipCall = async (req, res) => {
             sipLiveKitService.makeOutboundCall(sipConfigDoc, cleanTo, roomName, contact_name || cleanTo)
         ]);
 
-        // Log the SIP web call in unified call history
+        // Always log every SIP web call in unified call history (even if contact is not yet in DB)
         let resolvedContactId = contact_id || null;
         if (!resolvedContactId) {
             const digits = cleanTo.replace(/[^\d]/g, '').slice(-10);
@@ -400,18 +403,25 @@ export const startWebSipCall = async (req, res) => {
                 resolvedContactId = c?._id || null;
             }
         }
-        if (resolvedContactId) {
-            await WhatsappCallLog.create({
-                user_id: userId,
-                contact_id: resolvedContactId,
-                phone_number_id: fromExt,
-                agent_id: sipConfigDoc.call_agent_id || agentDoc?._id || null,
-                wa_call_id: roomName,
-                channel: 'sip',
-                status: 'answered',
-                metadata: { to_number: cleanTo, from_extension: fromExt, initiated_from: 'wa_chat_web' }
-            }).catch(() => {});
-        }
+        await WhatsappCallLog.create({
+            user_id: userId,
+            contact_id: resolvedContactId,
+            phone_number_id: fromExt,
+            agent_id: sipConfigDoc.call_agent_id || agentDoc?._id || null,
+            wa_call_id: roomName,
+            channel: 'sip',
+            call_type: 'outbound',
+            initiated_by: req.user._id || userId,
+            status: 'ringing',
+            start_time: new Date(),
+            metadata: {
+                to_number: cleanTo,
+                contact_name: contact_name || cleanTo,
+                from_extension: fromExt,
+                sip_host: sipConfigDoc.sip_host,
+                initiated_from: 'wa_chat_web'
+            }
+        }).catch((err) => console.warn('[SIP] Failed to create web call log:', err.message));
 
         return res.json({
             success: true,
@@ -434,18 +444,83 @@ export const startWebSipCall = async (req, res) => {
 
 export const hangupSipCall = async (req, res) => {
     try {
-        const { room_name } = req.body || {};
+        const { room_name, duration_sec } = req.body || {};
         if (!room_name) {
             return res.status(400).json({ success: false, message: 'room_name is required' });
         }
         const result = await sipLiveKitService.endCall(room_name);
+        const endTime = new Date();
+        const existingLog = await WhatsappCallLog.findOne({ wa_call_id: room_name }).select('start_time status').lean();
+        let computedDuration = 0;
+        if (typeof duration_sec === 'number' && duration_sec >= 0) {
+            computedDuration = Math.round(duration_sec);
+        } else if (existingLog?.start_time) {
+            computedDuration = Math.max(0, Math.round((endTime.getTime() - new Date(existingLog.start_time).getTime()) / 1000));
+        }
+
         await WhatsappCallLog.updateOne(
             { wa_call_id: room_name },
-            { $set: { status: 'completed', end_time: new Date() } }
-        ).catch(() => {});
-        return res.json({ success: true, message: 'Call ended', data: result });
+            {
+                $set: {
+                    status: 'completed',
+                    end_time: endTime,
+                    duration: computedDuration
+                }
+            }
+        ).catch((err) => console.warn('[SIP] Failed to update call log on hangup:', err.message));
+
+        return res.json({ success: true, message: 'Call ended', data: { ...result, duration: computedDuration } });
     } catch (error) {
         console.error('[SIP] hangupSipCall error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+export const uploadSipRecording = async (req, res) => {
+    try {
+        const { room_name } = req.body || {};
+        if (!room_name) {
+            return res.status(400).json({ success: false, message: 'room_name is required' });
+        }
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'Audio recording file is required' });
+        }
+
+        const recordingsDir = path.join(process.cwd(), 'uploads', 'recordings');
+        if (!fs.existsSync(recordingsDir)) {
+            fs.mkdirSync(recordingsDir, { recursive: true });
+        }
+
+        const safeRoom = String(room_name).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'sip';
+        const mime = req.file.mimetype || 'audio/webm';
+        const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'webm';
+        const filename = `sip_${safeRoom}_${Date.now()}.${ext}`;
+        const fullPath = path.join(recordingsDir, filename);
+
+        fs.writeFileSync(fullPath, req.file.buffer);
+        const publicPath = `/uploads/recordings/${filename}`;
+
+        await WhatsappCallLog.updateOne(
+            { wa_call_id: room_name },
+            {
+                $set: {
+                    recording_url: publicPath,
+                    'metadata.recording_mime': mime,
+                    'metadata.recording_size': req.file.size
+                },
+                $addToSet: {
+                    'recordings.agent': publicPath
+                }
+            }
+        );
+
+        return res.json({
+            success: true,
+            message: 'SIP call recording saved successfully',
+            data: { recording_url: publicPath }
+        });
+    } catch (error) {
+        console.error('[SIP] uploadSipRecording error:', error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -464,5 +539,6 @@ export default {
     getActiveSipExtension,
     startWebSipCall,
     hangupSipCall,
+    uploadSipRecording,
     getSipStatus
 };
