@@ -1,6 +1,7 @@
 import express from 'express';
 import multer from 'multer';
 import sipConfigController from '../controllers/sip-config.controller.js';
+import sipBrainController, { verifySipBrainSecret } from '../controllers/sip-brain.controller.js';
 import { authenticate } from '../middlewares/auth.js';
 import { checkPermission } from '../middlewares/permission.js';
 import { requireSubscription } from '../middlewares/plan-permission.js';
@@ -10,6 +11,11 @@ const recordingUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 25 * 1024 * 1024 }
 });
+
+// Server-to-server routes for BD VPS LiveKit AI Voice Worker
+router.post('/brain/init', verifySipBrainSecret, sipBrainController.initInboundBrain);
+router.post('/brain/tool', verifySipBrainSecret, sipBrainController.executeBrainTool);
+router.post('/brain/log', verifySipBrainSecret, recordingUpload.single('recording'), sipBrainController.finalizeBrainCallLog);
 
 router.use(authenticate);
 router.use(requireSubscription);

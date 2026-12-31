@@ -23,7 +23,7 @@ const FRAME_BYTES_24K = (OUTPUT_SAMPLE_RATE / 100) * 2; // 480 bytes per 10ms fr
 const SEND_BATCH_FRAMES = 6; // Batch ~60ms of 10ms 16kHz frames before sending over WS
 
 // ElevenLabs voice IDs are typically 20-char random strings; skip them for Gemini preset voices
-function resolveGeminiVoiceName(agent) {
+export function resolveGeminiVoiceName(agent) {
     const envVoice = (process.env.GEMINI_LIVE_VOICE || '').trim();
     if (envVoice) return envVoice;
 
@@ -35,6 +35,30 @@ function resolveGeminiVoiceName(agent) {
     if (looksLikeElevenLabsId) return DEFAULT_VOICE;
 
     return configured;
+}
+
+export function buildVoiceSystemPrompt(agent, options = {}) {
+    const isEcommerceEnabled = Boolean(agent?.ecommerce?.enabled);
+    let systemInstructionText = options.systemInstruction || agent?.ai_config?.prompt || 'You are a helpful, polite voice assistant.';
+    if (options.unifiedMemory) {
+        systemInstructionText += options.unifiedMemory;
+    }
+    if (agent?.ai_config?.include_concise_instruction !== false) {
+        systemInstructionText += `\n\nIMPORTANT VOICE CALL INSTRUCTIONS:\n- Keep your responses VERY short (1-3 natural spoken sentences max).\n- Do not include markdown, asterisks, bullet points, or emojis.\n- Speak naturally and clearly in Bengali (বাংলা) or the language the customer uses.\n- Be conversational, polite, warm, and brief.\n- Do NOT repeat information you have already provided in this conversation.\n- Do NOT ask for information the customer has already given.`;
+    }
+    if (isEcommerceEnabled) {
+        const insideDhaka = agent.ecommerce.shipping_inside_dhaka || 80;
+        const outsideDhaka = agent.ecommerce.shipping_outside_dhaka || 120;
+        const hotline = agent.ecommerce.support_hotline || '';
+        systemInstructionText += `\n\nE-COMMERCE VOICE RULES:\n- Always use search_products with SHORT core keywords (e.g. "blazer", "hoodie", "jacket" — NOT "casual blazer men"). If a specific phrase returns nothing, try a shorter single-word search before saying out of stock!\n- Understand Bengali voice transcription variations naturally (e.g. if a caller says a similar-sounding word in Bengali for a clothing/product term, map it to the right English product keyword when searching).\n- LIVE WHATSAPP SYNC: When a customer asks if you have a product, wants to see photos/details/links, or wants options to browse, call send_whatsapp_product_message to send the product photo + price + link directly to their WhatsApp chat RIGHT NOW during the call! Then warmly tell them: "জি স্যার, আমাদের কাছে আছে! আমি আপনার হোয়াটসঅ্যাপে ছবি আর লিংক পাঠিয়ে দিয়েছি, কাইন্ডলি একটু চেক করে জানান কোনটা আপনার পছন্দ হয়েছে।"\n- Delivery charges: Inside Dhaka ৳${insideDhaka}, Outside Dhaka ৳${outsideDhaka}.${hotline ? ` Support hotline: ${hotline}.` : ''}\n- NEVER call place_ecommerce_order until you have confirmed ALL of: exact product_id, variation/color/size (if available), quantity, customer full name, full 11-digit mobile number, and full delivery address.\n- After placing an order, clearly speak the order number to the customer.`;
+    }
+    const transferExtensions = Array.isArray(options.transferExtensions) ? options.transferExtensions : [];
+    const activeTransferExts = transferExtensions.filter(e => e && e.is_active !== false && e.target);
+    if (activeTransferExts.length > 0) {
+        const deptSummary = activeTransferExts.map(e => `- ${e.name} → ${e.target_type === 'phone' ? 'Mobile' : 'Ext'} ${e.target}${e.description ? ` (${e.description})` : ''}`).join('\n');
+        systemInstructionText += `\n\nCALL TRANSFER / FORWARDING RULES:\nYou can transfer this call live using the transfer_call tool when the customer asks for a human representative or another department:\n${deptSummary}\nBefore transferring, politely say 1 short sentence like: "জি স্যার, আমি আপনাকে আমাদের প্রতিনিধির কাছে ট্রান্সফার করে দিচ্ছি—একটু লাইনে থাকুন।"`;
+    }
+    return systemInstructionText;
 }
 
 function buildTransferTool(transferExtensions = []) {
@@ -63,7 +87,7 @@ function buildTransferTool(transferExtensions = []) {
     };
 }
 
-function buildEcommerceTools(transferExtensions = []) {
+export function buildEcommerceTools(transferExtensions = []) {
     const transferDecl = buildTransferTool(transferExtensions);
     return [
         {
@@ -198,26 +222,9 @@ class GeminiLiveService {
         const voiceName = resolveGeminiVoiceName(agent);
         const isEcommerceEnabled = Boolean(agent?.ecommerce?.enabled);
 
-        let systemInstructionText = options.systemInstruction || agent?.ai_config?.prompt || 'You are a helpful, polite voice assistant.';
-        if (options.unifiedMemory) {
-            systemInstructionText += options.unifiedMemory;
-        }
-        if (agent?.ai_config?.include_concise_instruction !== false) {
-            systemInstructionText += `\n\nIMPORTANT VOICE CALL INSTRUCTIONS:\n- Keep your responses VERY short (1-3 natural spoken sentences max).\n- Do not include markdown, asterisks, bullet points, or emojis.\n- Speak naturally and clearly in Bengali (বাংলা) or the language the customer uses.\n- Be conversational, polite, warm, and brief.\n- Do NOT repeat information you have already provided in this conversation.\n- Do NOT ask for information the customer has already given.`;
-        }
-        if (isEcommerceEnabled) {
-            const insideDhaka = agent.ecommerce.shipping_inside_dhaka || 80;
-            const outsideDhaka = agent.ecommerce.shipping_outside_dhaka || 120;
-            const hotline = agent.ecommerce.support_hotline || '';
-            systemInstructionText += `\n\nE-COMMERCE VOICE RULES:\n- Always use search_products with SHORT core keywords (e.g. "blazer", "hoodie", "jacket" — NOT "casual blazer men"). If a specific phrase returns nothing, try a shorter single-word search before saying out of stock!\n- Understand Bengali voice transcription variations naturally (e.g. if a caller says a similar-sounding word in Bengali for a clothing/product term, map it to the right English product keyword when searching).\n- LIVE WHATSAPP SYNC: When a customer asks if you have a product, wants to see photos/details/links, or wants options to browse, call send_whatsapp_product_message to send the product photo + price + link directly to their WhatsApp chat RIGHT NOW during the call! Then warmly tell them: "জি স্যার, আমাদের কাছে আছে! আমি আপনার হোয়াটসঅ্যাপে ছবি আর লিংক পাঠিয়ে দিয়েছি, কাইন্ডলি একটু চেক করে জানান কোনটা আপনার পছন্দ হয়েছে।"\n- Delivery charges: Inside Dhaka ৳${insideDhaka}, Outside Dhaka ৳${outsideDhaka}.${hotline ? ` Support hotline: ${hotline}.` : ''}\n- NEVER call place_ecommerce_order until you have confirmed ALL of: exact product_id, variation/color/size (if available), quantity, customer full name, full 11-digit mobile number, and full delivery address.\n- After placing an order, clearly speak the order number to the customer.`;
-        }
-
+        const systemInstructionText = buildVoiceSystemPrompt(agent, options);
         const transferExtensions = Array.isArray(options.transferExtensions) ? options.transferExtensions : [];
         const activeTransferExts = transferExtensions.filter(e => e && e.is_active !== false && e.target);
-        if (activeTransferExts.length > 0) {
-            const deptSummary = activeTransferExts.map(e => `- ${e.name} → ${e.target_type === 'phone' ? 'Mobile' : 'Ext'} ${e.target}${e.description ? ` (${e.description})` : ''}`).join('\n');
-            systemInstructionText += `\n\nCALL TRANSFER / FORWARDING RULES:\nYou can transfer this call live using the transfer_call tool when the customer asks for a human representative or another department:\n${deptSummary}\nBefore transferring, politely say 1 short sentence like: "জি স্যার, আমি আপনাকে আমাদের প্রতিনিধির কাছে ট্রান্সফার করে দিচ্ছি—একটু লাইনে থাকুন।"`;
-        }
 
         const entry = {
             waCallId,
@@ -445,125 +452,129 @@ class GeminiLiveService {
         }
     }
 
-    async _handleToolCalls(entry, functionCalls) {
+    async executeSingleTool(entry, name, args) {
         const { agent, callLog, waCallId } = entry;
+        let result = { error: 'Unknown tool' };
+        try {
+            if (name === 'search_products') {
+                const liveRes = await getEcommerceLiveContext(agent.ecommerce, args?.query || '', '');
+                if (liveRes?.matchedProduct) {
+                    entry.lastMatchedProduct = liveRes.matchedProduct;
+                }
+                result = {
+                    context: liveRes?.context || 'No matching products found.',
+                    matched_product: liveRes?.matchedProduct
+                        ? {
+                            id: liveRes.matchedProduct.id,
+                            name: liveRes.matchedProduct.name,
+                            slug: liveRes.matchedProduct.slug,
+                            price: liveRes.matchedProduct.sale_price || liveRes.matchedProduct.price
+                        }
+                        : null
+                };
+            } else if (name === 'get_product_details') {
+                const product = await getEcommerceLiveProduct(agent.ecommerce, args?.slug || '');
+                if (product) {
+                    entry.lastMatchedProduct = product;
+                    result = { details: formatProductContext(product, agent.ecommerce) };
+                } else {
+                    result = { details: 'Product not found.' };
+                }
+            } else if (name === 'send_whatsapp_product_message') {
+                result = await this._sendWhatsAppProductCards(entry, args || {});
+            } else if (name === 'transfer_call') {
+                const destName = String(args?.destination_name || '').toLowerCase();
+                const matched = (entry.transferExtensions || []).find(
+                    e => e.name.toLowerCase() === destName || e.target === args?.target || (e.keywords || []).some(k => destName.includes(k.toLowerCase()))
+                ) || (entry.transferExtensions || [])[0];
+                if (!matched) {
+                    result = { transferred: false, error: 'No matching transfer extension configured.' };
+                } else if (entry.sipContext?.roomName && entry.sipContext?.participantIdentity) {
+                    const tx = await sipLiveKitService.transferCall(
+                        entry.sipContext.roomName,
+                        entry.sipContext.participantIdentity,
+                        matched.target,
+                        matched.target_type,
+                        entry.sipContext.sipHost
+                    );
+                    if (entry.callLog?._id) {
+                        await WhatsappCallLog.updateOne(
+                            { _id: entry.callLog._id },
+                            { $set: { transferred_to: tx.transfer_uri } }
+                        ).catch(() => {});
+                    }
+                    result = { ...tx, department: matched.name, message: matched.transfer_message };
+                } else {
+                    result = { transferred: false, pending: true, department: matched.name, target: matched.target, message: `Transfer target resolved: ${matched.name} (${matched.target}). Live SIP REFER requires an active SIP room.` };
+                }
+            } else if (name === 'place_ecommerce_order') {
+                const od = args || {};
+                const qty = Number(od.quantity);
+                if (!qty || qty < 1) {
+                    result = { success: false, error: 'MISSING_QUANTITY: Please ask the customer how many pieces (quantity) they want before placing the order.' };
+                } else {
+                    let variationInfo = null;
+                    const targetProd = entry.lastMatchedProduct;
+                    let vars = targetProd?.variations;
+                    if (typeof vars === 'string') {
+                        try { vars = JSON.parse(vars); } catch (_) { vars = []; }
+                    }
+                    const hasVariations = Array.isArray(vars) && vars.length > 0;
+                    if (hasVariations && (!od.variation || !String(od.variation).trim())) {
+                        result = { success: false, error: 'MISSING_VARIATION: This product has multiple color/size variations. Please ask the customer which exact color/size they want before placing the order.' };
+                    } else {
+                        if (targetProd) {
+                            variationInfo = resolveProductVariation(targetProd, od.variation || '', od);
+                        }
+                        const orderRes = await placeEcommerceOrder(agent.ecommerce, {
+                            name: od.name,
+                            phone: String(od.phone || '').replace(/[^\d+]/g, ''),
+                            address: od.address,
+                            area: od.area || 'Inside Dhaka',
+                            shipping_cost: Number(od.shipping_cost) || agent.ecommerce.shipping_inside_dhaka || 80,
+                            notes: `Placed via Gemini 4 Live Voice Call (${waCallId})`,
+                            products: [{
+                                product_id: Number(od.product_id),
+                                ...(variationInfo?.variationId ? { product_variation_id: variationInfo.variationId } : {}),
+                                ...(variationInfo?.snapshot ? { variation_snapshot: variationInfo.snapshot } : {}),
+                                quantity: qty,
+                                price: Number(od.price)
+                            }]
+                        });
+
+                        const freshCallLog = callLog?._id ? await WhatsappCallLog.findById(callLog._id) : null;
+                        if (freshCallLog) {
+                            freshCallLog.triggered_functions = freshCallLog.triggered_functions || [];
+                            freshCallLog.triggered_functions.push({
+                                function_id: 'valokichu_place_order',
+                                function_name: 'place_ecommerce_order',
+                                matched_keyword: 'gemini_live_order',
+                                triggered_at: new Date(),
+                                executed_at: new Date(),
+                                result: orderRes
+                            });
+                            await freshCallLog.save().catch(() => {});
+                        }
+
+                        result = orderRes;
+                    }
+                }
+            }
+        } catch (err) {
+            console.error(`[GeminiLive][Tool] ${name} failed:`, err.message);
+            result = { success: false, error: err.message };
+        }
+        return result;
+    }
+
+    async _handleToolCalls(entry, functionCalls) {
+        const { waCallId } = entry;
         const functionResponses = [];
 
         for (const call of functionCalls) {
             const { id, name, args } = call;
             console.log(`[GeminiLive][Tool] Executing ${name} for ${waCallId}`, args);
-            let result = { error: 'Unknown tool' };
-
-            try {
-                if (name === 'search_products') {
-                    const liveRes = await getEcommerceLiveContext(agent.ecommerce, args?.query || '', '');
-                    if (liveRes?.matchedProduct) {
-                        entry.lastMatchedProduct = liveRes.matchedProduct;
-                    }
-                    result = {
-                        context: liveRes?.context || 'No matching products found.',
-                        matched_product: liveRes?.matchedProduct
-                            ? {
-                                id: liveRes.matchedProduct.id,
-                                name: liveRes.matchedProduct.name,
-                                slug: liveRes.matchedProduct.slug,
-                                price: liveRes.matchedProduct.sale_price || liveRes.matchedProduct.price
-                            }
-                            : null
-                    };
-                } else if (name === 'get_product_details') {
-                    const product = await getEcommerceLiveProduct(agent.ecommerce, args?.slug || '');
-                    if (product) {
-                        entry.lastMatchedProduct = product;
-                        result = { details: formatProductContext(product, agent.ecommerce) };
-                    } else {
-                        result = { details: 'Product not found.' };
-                    }
-                } else if (name === 'send_whatsapp_product_message') {
-                    result = await this._sendWhatsAppProductCards(entry, args || {});
-                } else if (name === 'transfer_call') {
-                    const destName = String(args?.destination_name || '').toLowerCase();
-                    const matched = (entry.transferExtensions || []).find(
-                        e => e.name.toLowerCase() === destName || e.target === args?.target || (e.keywords || []).some(k => destName.includes(k.toLowerCase()))
-                    ) || (entry.transferExtensions || [])[0];
-                    if (!matched) {
-                        result = { transferred: false, error: 'No matching transfer extension configured.' };
-                    } else if (entry.sipContext?.roomName && entry.sipContext?.participantIdentity) {
-                        const tx = await sipLiveKitService.transferCall(
-                            entry.sipContext.roomName,
-                            entry.sipContext.participantIdentity,
-                            matched.target,
-                            matched.target_type,
-                            entry.sipContext.sipHost
-                        );
-                        if (entry.callLog?._id) {
-                            await WhatsappCallLog.updateOne(
-                                { _id: entry.callLog._id },
-                                { $set: { transferred_to: tx.transfer_uri } }
-                            ).catch(() => {});
-                        }
-                        result = { ...tx, department: matched.name, message: matched.transfer_message };
-                    } else {
-                        result = { transferred: false, pending: true, department: matched.name, target: matched.target, message: `Transfer target resolved: ${matched.name} (${matched.target}). Live SIP REFER requires an active SIP room.` };
-                    }
-                } else if (name === 'place_ecommerce_order') {
-                    const od = args || {};
-                    const qty = Number(od.quantity);
-                    if (!qty || qty < 1) {
-                        result = { success: false, error: 'MISSING_QUANTITY: Please ask the customer how many pieces (quantity) they want before placing the order.' };
-                    } else {
-                        let variationInfo = null;
-                        const targetProd = entry.lastMatchedProduct;
-                        let vars = targetProd?.variations;
-                        if (typeof vars === 'string') {
-                            try { vars = JSON.parse(vars); } catch (_) { vars = []; }
-                        }
-                        const hasVariations = Array.isArray(vars) && vars.length > 0;
-                        if (hasVariations && (!od.variation || !String(od.variation).trim())) {
-                            result = { success: false, error: 'MISSING_VARIATION: This product has multiple color/size variations. Please ask the customer which exact color/size they want before placing the order.' };
-                        } else {
-                            if (targetProd) {
-                                variationInfo = resolveProductVariation(targetProd, od.variation || '', od);
-                            }
-                            const orderRes = await placeEcommerceOrder(agent.ecommerce, {
-                                name: od.name,
-                                phone: String(od.phone || '').replace(/[^\d+]/g, ''),
-                                address: od.address,
-                                area: od.area || 'Inside Dhaka',
-                                shipping_cost: Number(od.shipping_cost) || agent.ecommerce.shipping_inside_dhaka || 80,
-                                notes: `Placed via Gemini 4 Live Voice Call (${waCallId})`,
-                                products: [{
-                                    product_id: Number(od.product_id),
-                                    ...(variationInfo?.variationId ? { product_variation_id: variationInfo.variationId } : {}),
-                                    ...(variationInfo?.snapshot ? { variation_snapshot: variationInfo.snapshot } : {}),
-                                    quantity: qty,
-                                    price: Number(od.price)
-                                }]
-                            });
-
-                            const freshCallLog = callLog?._id ? await WhatsappCallLog.findById(callLog._id) : null;
-                            if (freshCallLog) {
-                                freshCallLog.triggered_functions = freshCallLog.triggered_functions || [];
-                                freshCallLog.triggered_functions.push({
-                                    function_id: 'valokichu_place_order',
-                                    function_name: 'place_ecommerce_order',
-                                    matched_keyword: 'gemini_live_order',
-                                    triggered_at: new Date(),
-                                    executed_at: new Date(),
-                                    result: orderRes
-                                });
-                                await freshCallLog.save().catch(() => {});
-                            }
-
-                            result = orderRes;
-                        }
-                    }
-                }
-            } catch (err) {
-                console.error(`[GeminiLive][Tool] ${name} failed:`, err.message);
-                result = { success: false, error: err.message };
-            }
-
+            const result = await this.executeSingleTool(entry, name, args);
             functionResponses.push({
                 id,
                 name,
@@ -583,14 +594,23 @@ class GeminiLiveService {
     async _sendWhatsAppProductCards(entry, { slug, query, note }) {
         const { agent, callLog, waCallId } = entry;
         try {
-            if (!callLog?.phone_number_id || !callLog?.contact_id) {
-                return { sent: false, error: 'Missing caller phone_number_id or contact_id for WhatsApp messaging.' };
+            if (!callLog?.contact_id) {
+                return { sent: false, error: 'Missing caller contact_id for WhatsApp messaging.' };
             }
 
-            const phoneDoc = await WhatsappPhoneNumber.findOne({
-                phone_number_id: callLog.phone_number_id,
-                deleted_at: null
-            }).populate('waba_id').lean();
+            let phoneDoc = callLog.phone_number_id
+                ? await WhatsappPhoneNumber.findOne({
+                    phone_number_id: callLog.phone_number_id,
+                    deleted_at: null
+                }).populate('waba_id').lean()
+                : null;
+
+            if (!phoneDoc && agent?.user_id) {
+                phoneDoc = await WhatsappPhoneNumber.findOne({
+                    user_id: agent.user_id,
+                    deleted_at: null
+                }).sort({ is_active: -1, updated_at: -1 }).populate('waba_id').lean();
+            }
 
             if (!phoneDoc) {
                 return { sent: false, error: 'WhatsApp phone number configuration not found.' };

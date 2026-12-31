@@ -148,6 +148,12 @@ class SipLiveKitService {
         const matchedIn = existingInbound.find(
             t => t.sipTrunkId === inboundTrunkId || (t.name === `${prefix}-inbound`)
         );
+        const inboundOpts = {
+            headersToAttributes: {
+                'X-Caller-Number': 'caller_number',
+                'X-Called-Number': 'called_number'
+            }
+        };
         if (matchedIn) {
             inboundTrunkId = matchedIn.sipTrunkId;
             await sipClient.updateSipInboundTrunkFields(inboundTrunkId, {
@@ -155,11 +161,11 @@ class SipLiveKitService {
                 numbers
             }).catch(async () => {
                 await sipClient.deleteSipTrunk(inboundTrunkId).catch(() => {});
-                const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, {});
+                const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, inboundOpts);
                 inboundTrunkId = created.sipTrunkId;
             });
         } else {
-            const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, {});
+            const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, inboundOpts);
             inboundTrunkId = created.sipTrunkId;
         }
 
