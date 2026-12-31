@@ -202,7 +202,8 @@ class WhatsappCallingController {
     async getCallLogs(req, res) {
         try {
             const { page = 1, limit = 10, search = '', agentId, contact_id, phone_number_id } = req.query;
-            const query = { user_id: req.user._id };
+            const ownerId = req.user.owner_id || req.user._id;
+            const query = { user_id: ownerId };
 
             if (agentId) query.agent_id = agentId;
             if (contact_id) query.contact_id = contact_id;
@@ -211,14 +212,18 @@ class WhatsappCallingController {
             if (search) {
                 query.$or = [
                     { whatsapp_user_id: { $regex: search, $options: 'i' } },
-                    { call_sid: { $regex: search, $options: 'i' } }
+                    { call_sid: { $regex: search, $options: 'i' } },
+                    { wa_call_id: { $regex: search, $options: 'i' } },
+                    { 'metadata.to_number': { $regex: search, $options: 'i' } },
+                    { 'metadata.caller_number': { $regex: search, $options: 'i' } },
+                    { 'metadata.contact_name': { $regex: search, $options: 'i' } }
                 ];
             }
 
             const skip = (parseInt(page) - 1) * parseInt(limit);
 
             const logs = await WhatsappCallLog.find(query)
-                .select('-last_api_context -recordings -phone_number_id -transcription -transcription_json -nodes_executed -triggered_functions')
+                .select('-last_api_context -transcription -transcription_json -nodes_executed -triggered_functions')
                 .populate('agent_id', 'name')
                 .populate('contact_id', 'name phone_number')
                 .sort({ created_at: -1 })
@@ -443,7 +448,7 @@ class WhatsappCallingController {
     async getCallLogById(req, res) {
         try {
             const { id } = req.params;
-            const userId = req.user._id;
+            const userId = req.user.owner_id || req.user._id;
 
             const callLog = await WhatsappCallLog.findOne({
                 _id: id,
@@ -451,8 +456,7 @@ class WhatsappCallingController {
             })
                 .select('-last_api_context')
                 .populate('agent_id', 'name')
-                .populate('contact_id')
-                .populate('phone_number_id');
+                .populate('contact_id');
 
             if (!callLog) {
                 return res.status(404).json({ message: 'Call log not found' });

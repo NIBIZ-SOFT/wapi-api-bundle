@@ -149,6 +149,7 @@ class SipLiveKitService {
             t => t.sipTrunkId === inboundTrunkId || (t.name === `${prefix}-inbound`)
         );
         const inboundOpts = {
+            allowedAddresses: ['127.0.0.1/32', '154.89.7.119/32', '103.163.246.124/32'],
             headersToAttributes: {
                 'X-Caller-Number': 'caller_number',
                 'X-Called-Number': 'called_number'
