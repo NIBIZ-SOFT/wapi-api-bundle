@@ -3864,9 +3864,12 @@ export const getEmbbededSignupConnection = async (req, res) => {
     let webhookSubscribed = false;
     try {
       await subscribeWabaToApp(signupData.waba_id, accessToken);
+      console.log('Successfully subscribed WABA to app webhooks:', signupData.waba_id);
       webhookSubscribed = true;
       console.log(`[EmbeddedSignup] Subscribed WABA ${signupData.waba_id} to app webhooks using ${tokenSource}`);
     } catch (subErr) {
+      console.warn('Warning: Failed to subscribe WABA with user token:', subErr.response?.data || subErr.message);
+      // Attempt subscribing with app credentials fallback
       console.warn('Warning: Failed to subscribe WABA with resolved token:', subErr.response?.data || subErr.message);
       try {
         await axios.post(
@@ -3909,7 +3912,31 @@ export const getEmbbededSignupConnection = async (req, res) => {
           phoneData = phoneRes.data;
         }
       } catch (phoneErr) {
-        console.warn(`[EmbeddedSignup] Direct phone details fetch failed (${phoneErr.response?.data?.error?.message || phoneErr.message})`);
+        console.warn(`[EmbeddedSignup] Direct phone details fetch failed (${phoneErr.response?.data?.error?.message || phoneErr.message}), trying WABA phone numbers list...`);
+      }
+    }
+
+    if (!phoneData.display_phone_number) {
+      try {
+        const wabaPhonesRes = await axios.get(
+          `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${signupData.waba_id}/phone_numbers`,
+          {
+            params: {
+              fields: 'id,display_phone_number,verified_name,code_verification_status,status,quality_rating,is_on_biz_app,platform_type'
+            },
+            headers: {
+              Authorization: `Bearer ${accessToken}`
+            }
+          }
+        );
+        const matched = (wabaPhonesRes.data?.data || []).find(
+          (p) => String(p.id) === String(signupData.phone_number_id)
+        );
+        if (matched) {
+          phoneData = matched;
+        }
+      } catch (wabaErr) {
+        console.warn('[EmbeddedSignup] WABA phone numbers list fetch also failed:', wabaErr.response?.data || wabaErr.message);
       }
     }
 
