@@ -195,23 +195,34 @@ class SipLiveKitService {
             matchedRule = null;
         }
         if (!matchedRule) {
-            const createdRule = await sipClient.createSipDispatchRule(
-                {
-                    type: 'individual',
-                    roomPrefix: `sip-${sipConfig.workspace_id || sipConfig.user_id}-`
-                },
-                {
-                    name: `${prefix}-dispatch`,
-                    trunkIds: [inboundTrunkId],
-                    metadata: JSON.stringify({
-                        user_id: String(sipConfig.user_id),
-                        workspace_id: sipConfig.workspace_id ? String(sipConfig.workspace_id) : null,
-                        call_agent_id: sipConfig.call_agent_id ? String(sipConfig.call_agent_id) : null,
-                        ai_extension: sipConfig.ai_extension || '1000'
-                    })
+            try {
+                const createdRule = await sipClient.createSipDispatchRule(
+                    {
+                        type: 'individual',
+                        roomPrefix: `sip-${sipConfig.workspace_id || sipConfig.user_id}-`
+                    },
+                    {
+                        name: `${prefix}-dispatch`,
+                        trunkIds: [inboundTrunkId],
+                        metadata: JSON.stringify({
+                            user_id: String(sipConfig.user_id),
+                            workspace_id: sipConfig.workspace_id ? String(sipConfig.workspace_id) : null,
+                            call_agent_id: sipConfig.call_agent_id ? String(sipConfig.call_agent_id) : null,
+                            ai_extension: sipConfig.ai_extension || '1000'
+                        })
+                    }
+                );
+                dispatchRuleId = createdRule.sipDispatchRuleId;
+            } catch (ruleErr) {
+                const sharedRule = existingRules.find(
+                    r => Array.isArray(r.trunkIds) && r.trunkIds.includes(inboundTrunkId)
+                );
+                if (sharedRule) {
+                    dispatchRuleId = sharedRule.sipDispatchRuleId;
+                } else {
+                    throw ruleErr;
                 }
-            );
-            dispatchRuleId = createdRule.sipDispatchRuleId;
+            }
         } else {
             dispatchRuleId = matchedRule.sipDispatchRuleId;
         }
