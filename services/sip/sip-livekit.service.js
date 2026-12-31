@@ -165,8 +165,19 @@ class SipLiveKitService {
                 inboundTrunkId = created.sipTrunkId;
             });
         } else {
-            const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, inboundOpts);
-            inboundTrunkId = created.sipTrunkId;
+            try {
+                const created = await sipClient.createSipInboundTrunk(`${prefix}-inbound`, numbers, inboundOpts);
+                inboundTrunkId = created.sipTrunkId;
+            } catch (err) {
+                const shared = existingInbound.find(t =>
+                    Array.isArray(t.numbers) && numbers.some(n => t.numbers.includes(n) || t.numbers.includes(`+${n}`))
+                );
+                if (shared) {
+                    inboundTrunkId = shared.sipTrunkId;
+                } else {
+                    throw err;
+                }
+            }
         }
 
         // 3. Inbound Dispatch Rule -> route to workspace room prefix
