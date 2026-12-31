@@ -61,7 +61,7 @@ export function buildVoiceSystemPrompt(agent, options = {}) {
     return systemInstructionText;
 }
 
-function buildTransferTool(transferExtensions = []) {
+export function buildTransferTool(transferExtensions = []) {
     const activeExts = (transferExtensions || []).filter(e => e && e.is_active !== false && e.target);
     if (activeExts.length === 0) return null;
     const listDesc = activeExts
