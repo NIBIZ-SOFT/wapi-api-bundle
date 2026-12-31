@@ -13,6 +13,7 @@ const recordingUpload = multer({
 });
 
 // Server-to-server routes for BD VPS LiveKit AI Voice Worker
+router.get('/brain/trunks', verifySipBrainSecret, sipBrainController.getAllActiveTrunks);
 router.post('/brain/init', verifySipBrainSecret, sipBrainController.initInboundBrain);
 router.post('/brain/tool', verifySipBrainSecret, sipBrainController.executeBrainTool);
 router.post('/brain/log', verifySipBrainSecret, recordingUpload.single('recording'), sipBrainController.finalizeBrainCallLog);

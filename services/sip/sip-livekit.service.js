@@ -152,7 +152,9 @@ class SipLiveKitService {
             allowedAddresses: ['127.0.0.1/32', '154.89.7.119/32', '103.163.246.124/32'],
             headersToAttributes: {
                 'X-Caller-Number': 'caller_number',
-                'X-Called-Number': 'called_number'
+                'X-Called-Number': 'called_number',
+                'X-Tenant-Agent-Id': 'tenant_agent_id',
+                'X-Tenant-Workspace-Id': 'tenant_workspace_id'
             }
         };
         if (matchedIn) {
@@ -275,6 +277,28 @@ class SipLiveKitService {
         const token = await at.toJwt();
         const wsUrl = httpUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
         return { token, wsUrl };
+    }
+
+    async syncBdPbxRegistrations() {
+        const { httpUrl, apiSecret } = getLiveKitConfig();
+        const secret = (process.env.SIP_BRAIN_SECRET || apiSecret || '').trim();
+        const syncUrl = process.env.BD_PBX_SYNC_URL || `${httpUrl.replace(/\/$/, '')}/pbx-sync`;
+        try {
+            const res = await fetch(syncUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-sip-brain-secret': secret
+                },
+                signal: AbortSignal.timeout(8000)
+            });
+            const data = await res.json().catch(() => ({}));
+            console.log('[SIP] BD PBX dynamic tenant sync:', res.status, data);
+            return data;
+        } catch (err) {
+            console.warn('[SIP] BD PBX dynamic tenant sync skipped/failed:', err.message);
+            return { synced: false, error: err.message };
+        }
     }
 }
 

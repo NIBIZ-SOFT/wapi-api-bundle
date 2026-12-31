@@ -1,6 +1,44 @@
-import { WhatsappCallSetting, WhatsappCallAgent, WhatsappCallLog, Contact, WhatsappPhoneNumber } from '../models/index.js';
+import { WhatsappCallSetting, WhatsappCallAgent, WhatsappCallLog, Contact, WhatsappPhoneNumber, SipConfig } from '../models/index.js';
 import axios from 'axios';
 import whatsappCallingService from '../services/whatsapp/whatsapp-calling.service.js';
+import sipLiveKitService from '../services/sip/sip-livekit.service.js';
+
+async function syncAgentSipToGateway(agent) {
+    if (!agent?.sip_config?.enabled) {
+        sipLiveKitService.syncBdPbxRegistrations().catch(() => {});
+        return;
+    }
+    const sc = agent.sip_config;
+    if (!sc.sip_host || !sc.sip_username || !sc.sip_password) return;
+
+    let sipDoc = await SipConfig.findOne({ user_id: agent.user_id, call_agent_id: agent._id });
+    if (!sipDoc) {
+        sipDoc = await SipConfig.findOne({ user_id: agent.user_id, enabled: true }).sort({ updated_at: -1 });
+    }
+    if (!sipDoc) {
+        sipDoc = new SipConfig({ user_id: agent.user_id, workspace_id: null });
+    }
+    sipDoc.enabled = true;
+    sipDoc.sip_host = sc.sip_host;
+    sipDoc.sip_port = sc.sip_port || 5060;
+    sipDoc.transport = sc.transport || 'TCP';
+    sipDoc.sip_username = sc.sip_username;
+    sipDoc.sip_password = sc.sip_password;
+    sipDoc.inbound_number = sc.inbound_number || '';
+    sipDoc.ai_extension = sc.ai_extension || sc.sip_username || '100';
+    sipDoc.call_agent_id = agent._id;
+    sipDoc.transfer_extensions = sc.transfer_extensions || [];
+
+    try {
+        const ids = await sipLiveKitService.syncWorkspaceTrunk(sipDoc);
+        Object.assign(sipDoc, ids, { sync_status: 'synced', last_synced_at: new Date(), last_sync_error: null });
+    } catch (err) {
+        sipDoc.sync_status = 'error';
+        sipDoc.last_sync_error = err.message;
+    }
+    await sipDoc.save().catch(() => {});
+    sipLiveKitService.syncBdPbxRegistrations().catch(() => {});
+}
 
 class WhatsappCallingController {
     async getCallSettings(req, res) {
@@ -93,6 +131,7 @@ class WhatsappCallingController {
                 ...req.body,
                 user_id: req.user._id
             });
+            await syncAgentSipToGateway(agent);
             res.status(201).json(agent);
         } catch (error) {
             res.status(500).json({ message: error.message });
@@ -148,6 +187,7 @@ class WhatsappCallingController {
                 { returnDocument: 'after' }
             );
             if (!agent) return res.status(404).json({ message: 'Agent not found' });
+            await syncAgentSipToGateway(agent);
             res.status(200).json(agent);
         } catch (error) {
             res.status(500).json({ message: error.message });

@@ -104,6 +104,17 @@ export const updateSipConfig = async (req, res) => {
         }
 
         await config.save();
+        if (config.enabled && config.sip_host && config.sip_username && config.sip_password) {
+            sipLiveKitService.syncWorkspaceTrunk(config)
+                .then(async (ids) => {
+                    Object.assign(config, ids, { sync_status: 'synced', last_synced_at: new Date(), last_sync_error: null });
+                    await config.save().catch(() => {});
+                    await sipLiveKitService.syncBdPbxRegistrations();
+                })
+                .catch(() => {});
+        } else {
+            sipLiveKitService.syncBdPbxRegistrations().catch(() => {});
+        }
 
         return res.json({
             success: true,
@@ -139,6 +150,7 @@ export const syncSipTrunk = async (req, res) => {
             config.last_synced_at = new Date();
             config.last_sync_error = null;
             await config.save();
+            await sipLiveKitService.syncBdPbxRegistrations();
 
             return res.json({
                 success: true,

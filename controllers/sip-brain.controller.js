@@ -320,9 +320,74 @@ export const finalizeBrainCallLog = async (req, res) => {
     }
 };
 
+export const getAllActiveTrunks = async (_req, res) => {
+    try {
+        const [sipConfigs, agents] = await Promise.all([
+            SipConfig.find({ enabled: true }).sort({ updated_at: -1 }).lean(),
+            WhatsappCallAgent.find({ deleted_at: null, 'sip_config.enabled': true })
+                .sort({ updated_at: -1 })
+                .lean()
+        ]);
+
+        const seen = new Set();
+        const trunks = [];
+
+        for (const cfg of sipConfigs) {
+            if (!cfg.sip_host || !cfg.sip_username || !cfg.sip_password) continue;
+            const port = Number(cfg.sip_port || 5060);
+            const key = `${cfg.sip_host}:${port}:${cfg.sip_username}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            trunks.push({
+                tenant_key: `sc_${String(cfg._id)}`,
+                user_id: String(cfg.user_id),
+                workspace_id: cfg.workspace_id ? String(cfg.workspace_id) : '',
+                agent_id: cfg.call_agent_id ? String(cfg.call_agent_id) : '',
+                sip_host: String(cfg.sip_host).trim(),
+                sip_port: port,
+                transport: String(cfg.transport || 'TCP').toUpperCase(),
+                sip_username: String(cfg.sip_username).trim(),
+                sip_password: String(cfg.sip_password),
+                inbound_number: String(cfg.inbound_number || cfg.ai_extension || cfg.sip_username).trim(),
+                ai_extension: String(cfg.ai_extension || cfg.sip_username).trim()
+            });
+        }
+
+        for (const ag of agents) {
+            const sc = ag.sip_config || {};
+            if (!sc.sip_host || !sc.sip_username || !sc.sip_password) continue;
+            const port = Number(sc.sip_port || 5060);
+            const key = `${sc.sip_host}:${port}:${sc.sip_username}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            trunks.push({
+                tenant_key: `ag_${String(ag._id)}`,
+                user_id: String(ag.user_id),
+                workspace_id: '',
+                agent_id: String(ag._id),
+                sip_host: String(sc.sip_host).trim(),
+                sip_port: port,
+                transport: String(sc.transport || 'TCP').toUpperCase(),
+                sip_username: String(sc.sip_username).trim(),
+                sip_password: String(sc.sip_password),
+                inbound_number: String(sc.inbound_number || sc.ai_extension || sc.sip_username).trim(),
+                ai_extension: String(sc.ai_extension || sc.sip_username).trim()
+            });
+        }
+
+        return res.json({ success: true, data: trunks });
+    } catch (error) {
+        console.error('[SIP Brain] getAllActiveTrunks error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 export default {
     verifySipBrainSecret,
     initInboundBrain,
     executeBrainTool,
-    finalizeBrainCallLog
+    finalizeBrainCallLog,
+    getAllActiveTrunks
 };
