@@ -186,9 +186,14 @@ class SipLiveKitService {
         // 3. Inbound Dispatch Rule -> route to workspace room prefix
         let dispatchRuleId = sipConfig.livekit_dispatch_rule_id;
         const existingRules = await sipClient.listSipDispatchRule();
-        const matchedRule = existingRules.find(
+        let matchedRule = existingRules.find(
             r => r.sipDispatchRuleId === dispatchRuleId || r.name === `${prefix}-dispatch`
         );
+        // Ensure the dispatch rule points to the current inboundTrunkId (delete & recreate if trunk was replaced)
+        if (matchedRule && Array.isArray(matchedRule.trunkIds) && matchedRule.trunkIds.length > 0 && !matchedRule.trunkIds.includes(inboundTrunkId)) {
+            await sipClient.deleteSipDispatchRule(matchedRule.sipDispatchRuleId).catch(() => {});
+            matchedRule = null;
+        }
         if (!matchedRule) {
             const createdRule = await sipClient.createSipDispatchRule(
                 {
